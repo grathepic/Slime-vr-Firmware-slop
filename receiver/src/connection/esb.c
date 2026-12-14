@@ -645,7 +645,7 @@ uint8_t esb_add_pair(uint64_t addr)
 	}
 	if (id == stored_trackers)
 	{
-		if(id == (sizeof(stored_tracker_addr) / sizeof(stored_tracker_addr[0])))
+		if (id >= (int)(sizeof(stored_tracker_addr) / sizeof(stored_tracker_addr[0])))
 			return ESB_STATUS_NO_SLOTS;
 		LOG_INF("Added device on id %d with address %012llX", id, addr);
 		stored_tracker_addr[id] = addr;
@@ -671,6 +671,8 @@ uint8_t esb_get_tracker_id(uint64_t addr) {
 void esb_clear(void)
 {
 	stored_trackers = 0;
+	memset(stored_tracker_addr, 0, sizeof(stored_tracker_addr));
+	tdma_init();
 	sys_write(STORED_TRACKERS, NULL, &stored_trackers, sizeof(stored_trackers));
 	LOG_INF("NVS Reset");
 }
@@ -690,7 +692,7 @@ void prepare_dongle_sate_packet() {
 	memcpy(&tx_payload_dongle_sate.data[2], addr, 6);
 	tx_payload_dongle_sate.data[8] = ESB_ALLOWED_CHANNEL_BUNDLES[currentChannelBundle];
 
-	uint8_t accepts_new_trackers = (stored_trackers != MAX_TRACKERS ? 1 : 0) << 0; // Accepts new trackers? - 0/1 bit, 1 if the dongle has empty slots to accept new tracker pairings
+	uint8_t accepts_new_trackers = (stored_trackers < MAX_TRACKERS ? 1 : 0) << 0; // Accepts new trackers? - 0/1 bit, 1 if the dongle has empty slots to accept new tracker pairings
 	uint8_t force_pairing_flag = (0) << 1; // Force pair - 0/1 bit, tells unconnected trackers to pair to this dongle even if they have pairing information saved
 	tx_payload_dongle_sate.data[9] = accepts_new_trackers | force_pairing_flag; // Dongle sate flags
 
@@ -871,6 +873,11 @@ static void esb_thread(void) {
 	clocks_start();
 
 	sys_read(STORED_TRACKERS, &stored_trackers, sizeof(stored_trackers));
+	if (stored_trackers > MAX_TRACKERS) {
+		LOG_WRN("Stored tracker count %d exceeds MAX_TRACKERS (%d), clamping", stored_trackers, MAX_TRACKERS);
+		stored_trackers = MAX_TRACKERS;
+		sys_write(STORED_TRACKERS, NULL, &stored_trackers, sizeof(stored_trackers));
+	}
 	for (int i = 0; i < stored_trackers; i++)
 		sys_read(STORED_ADDR_0 + i, &stored_tracker_addr[i], sizeof(stored_tracker_addr[0]));
 	LOG_INF("%d/%d devices stored", stored_trackers, MAX_TRACKERS);
