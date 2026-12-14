@@ -306,7 +306,8 @@ int set_sensor_clock(bool enable, float rate, float *actual_rate)
 {
 #if CLK_EN_EXISTS
 	gpio_pin_set_dt(&clk_en, enable); // if enabling some external oscillator is available
-//	*actual_rate = enable ? (float)NSEC_PER_SEC / clk_out.period : 0; // assume pwm period is the same as an equivalent external oscillator
+	if (enable)
+		k_msleep(10); // allow external 32.768 kHz crystal oscillator to stabilize before IMU enables CLKIN
 	*actual_rate = enable ? 32768 : 0; // default
 	return 0;
 #endif

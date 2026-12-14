@@ -32,6 +32,8 @@ static const sensor_mag_t *ext_mag = NULL;
 
 LOG_MODULE_REGISTER(ICM45686, LOG_LEVEL_DBG);
 
+#define IREG_ACCESS_GAP_US 10
+
 int icm45_init(float clock_rate, float accel_time, float gyro_time, float *accel_actual_time, float *gyro_actual_time)
 {
 	// setup interface for SPI (no-op if using I2C)
@@ -43,33 +45,35 @@ int icm45_init(float clock_rate, float accel_time, float gyro_time, float *accel
 		clock_scale = clock_rate / clock_reference;
 		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_IOC_PAD_SCENARIO_OVRD, 0x06); // override pin 9 to CLKIN
 		err |= ssi_reg_update_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_RTC_CONFIG, 0x20, 0x20); // enable external CLKIN
-//		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_RTC_CONFIG, 0x23); // enable external CLKIN (0x20, default register value is 0x03)
 	}
-	uint8_t ireg_buf[3];
-	ireg_buf[0] = ICM45686_IPREG_BAR; // address is a word, icm is big endian
-	ireg_buf[1] = ICM45686_IPREG_BAR_REG_58;
-	ireg_buf[2] = 0xD9 & ~0x48; // disable internal pull resistors for AP pins (pin 13, 12)
-	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3); // write buffer
-	k_usleep(4); // Wait 4uS after writing IREG, as per datasheet
-	ireg_buf[1] = ICM45686_IPREG_BAR_REG_59;
-	ireg_buf[2] = 0xB6 & ~0x92; // disable internal pull resistors for AP pins (pin 7, 1, 14)
-	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3); // write buffer
-	k_usleep(4); // Wait 4uS after writing IREG, as per datasheet
-	ireg_buf[0] = ICM45686_IPREG_TOP1; // address is a word, icm is big endian
-	ireg_buf[1] = ICM45686_SREG_CTRL;
-	ireg_buf[2] = 0x02; // set big endian
-	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3); // write buffer
-	k_usleep(4); // Wait 4uS after writing IREG, as per datasheet
+
+	// Wake sensors FIRST before writing IREGs / FIFO config (ICM-45686 ignores IREG/FIFO writes in sleep mode)
 	last_accel_mode = 0xff; // reset last mode
 	last_gyro_mode = 0xff; // reset last mode
 	last_accel_odr = 0xff; // reset last odr
 	last_gyro_odr = 0xff; // reset last odr
 	drdy_enabled = false;
 	err |= icm45_update_odr(accel_time, gyro_time, accel_actual_time, gyro_actual_time);
+	k_msleep(2); // wait for internal oscillator & FIFO SRAM wake-up after PWR_MGMT0 transition
+
+	uint8_t ireg_buf[3];
+	ireg_buf[0] = ICM45686_IPREG_BAR; // address is a word, icm is big endian
+	ireg_buf[1] = ICM45686_IPREG_BAR_REG_58;
+	ireg_buf[2] = 0xD9 & ~0x48; // disable internal pull resistors for AP pins (pin 13, 12)
+	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3);
+	k_busy_wait(IREG_ACCESS_GAP_US);
+	ireg_buf[1] = ICM45686_IPREG_BAR_REG_59;
+	ireg_buf[2] = 0xB6 & ~0x92; // disable internal pull resistors for AP pins (pin 7, 1, 14)
+	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3);
+	k_busy_wait(IREG_ACCESS_GAP_US);
+	ireg_buf[0] = ICM45686_IPREG_TOP1; // address is a word, icm is big endian
+	ireg_buf[1] = ICM45686_SREG_CTRL;
+	ireg_buf[2] = 0x02; // set big endian
+	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3);
+	k_busy_wait(IREG_ACCESS_GAP_US);
+
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG0, 0x80 | 0b000111); // set FIFO stop-on-full mode, set FIFO depth to 2K bytes (see AN-000364)
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG3, 0x0F); // begin FIFO stream, hires, a+g
-
-	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_INT1_CONFIG2, INT1_MODE); // latch mode, push pull
 
 	if (err)
 		LOG_ERR("Communication error");
@@ -241,6 +245,7 @@ uint8_t icm45_setup_DRDY(uint16_t threshold)
 	buf[0] = threshold & 0xFF;
 	buf[1] = threshold >> 8;
 	int err = ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG1_0, buf, 2);
+	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_INT1_CONFIG2, INT1_MODE); // latch mode, push pull
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_INT1_CONFIG0, 0x02); // FIFO threshold interrupt
 	if (err)
 		LOG_ERR("Communication error");
@@ -260,18 +265,18 @@ uint8_t icm45_setup_WOM(void) // TODO: check if working
 	ireg_buf[0] = ICM45686_IPREG_SYS2; // address is a word, icm is big endian
 	ireg_buf[1] = ICM45686_IPREG_SYS2_REG_129;
 	ireg_buf[2] = 0x00; // set ACCEL_LP_AVG_SEL to 1x
-	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3); // write buffer
-	// should already be defaulted to AULP
-//	ireg_buf[0] = ICM45686_IPREG_TOP1;
-//	ireg_buf[1] = ICM45686_SMC_CONTROL_0;
-//	ireg_buf[2] = 0x60; // set ACCEL_LP_CLK_SEL to AULP
-//	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3); // write buffer
+	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3);
+	k_busy_wait(IREG_ACCESS_GAP_US);
 	ireg_buf[0] = ICM45686_IPREG_TOP1;
 	ireg_buf[1] = ICM45686_ACCEL_WOM_X_THR;
 	ireg_buf[2] = 0x08; // set wake thresholds // 8 x 3.9 mg is ~31.25 mg
-	ireg_buf[3] = 0x08; // set wake thresholds
-	ireg_buf[4] = 0x08; // set wake thresholds
-	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 5); // write buffer
+	// IREG bursts beyond {addr, first byte} are unsupported; write Y/Z via IREG_DATA
+	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3);
+	k_busy_wait(IREG_ACCESS_GAP_US);
+	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_DATA, 0x08); // Y_THR
+	k_busy_wait(IREG_ACCESS_GAP_US);
+	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_DATA, 0x08); // Z_THR
+	k_busy_wait(IREG_ACCESS_GAP_US);
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_TMST_WOM_CONFIG, 0x14); // enable WOM, enable WOM interrupt
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_INT1_CONFIG1, INT1_STATUS_WOM_X | INT1_STATUS_WOM_Y | INT1_STATUS_WOM_Z);
 	if (err)
@@ -546,7 +551,14 @@ uint16_t icm45_data_read(uint8_t *data, uint16_t len)
 	if (read_fifo)
 	{
 		uint8_t rawCount[2] = {0};
+		// Errata AN-000364 (2.2): read FIFO_COUNT twice and use the second reading
 		err |= ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_COUNT_0, &rawCount[0], 2);
+		err |= ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_COUNT_0, &rawCount[0], 2);
+		if (err)
+		{
+			LOG_ERR("Communication error");
+			return total;
+		}
 		uint16_t packets = (uint16_t)(rawCount[0] << 8 | rawCount[1]);
 
 		if (packets == 0)
@@ -561,9 +573,12 @@ uint16_t icm45_data_read(uint8_t *data, uint16_t len)
 
 		const uint16_t read_size = packets * PACKET_SIZE;
 
-		err |= ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_DATA, data, read_size, PACKET_SIZE);
+		err = ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_DATA, data, read_size, PACKET_SIZE);
 		if (err)
+		{
 			LOG_ERR("Communication error");
+			return total;
+		}
 
 		total += packets;
 	}
