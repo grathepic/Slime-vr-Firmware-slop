@@ -77,7 +77,8 @@ uint32_t tdma_ticks_till_our_window() {
 	} else {
 		uint16_t row = tdma_get_row(current_slot);
 		target_slot = tdma_get_slot_from_window(row, our_window);
-		if (target_slot < current_slot || (target_slot == current_slot && last_slot == current_slot)) {
+		if (target_slot < current_slot ||
+		    (target_slot == current_slot && (last_slot == current_slot || (timer & (TDMA_SLOT_SIZE - 1)) > 14))) {
 			target_slot = tdma_get_slot_from_window(row + 1, our_window);
 		}
 	}
@@ -108,7 +109,7 @@ bool tdma_is_our_window() {
 	if(last_slot == current_slot || current_slot < TDMA_DONGLE_SLOTS)
 		return false;
 	uint8_t current_window = tdma_get_window(current_slot);
-	if(current_window == our_window) {
+	if (current_window == our_window && (timer & (TDMA_SLOT_SIZE - 1)) <= 14) {
 		last_slot = current_slot;
 		return true;
 	}

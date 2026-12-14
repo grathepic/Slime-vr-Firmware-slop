@@ -433,8 +433,8 @@ void esb_write_current() {
 		if (ticks > (TDMA_MAX_TRACKERS + TDMA_DONGLE_SLOTS) * TDMA_SLOT_SIZE) {
 			ticks = (TDMA_MAX_TRACKERS + TDMA_DONGLE_SLOTS) * TDMA_SLOT_SIZE;
 		}
-		if (ticks > 2) {
-			k_sleep(K_CYC(ticks - 1));
+		if (ticks > 3) {
+			k_sleep(K_CYC(ticks - 2));
 		} else {
 			k_sleep(K_TICKS(1));
 		}
