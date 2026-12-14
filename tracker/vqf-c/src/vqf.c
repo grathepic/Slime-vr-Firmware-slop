@@ -435,20 +435,42 @@ void updateGyr(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
     // remove estimated gyro bias
     vqf_real_t gyrNoBias[3] = {gyr[0]-state->bias[0], gyr[1]-state->bias[1], gyr[2]-state->bias[2]};
 
-    // gyroscope prediction step
-    vqf_real_t gyrNorm = norm(gyrNoBias, 3);
-    vqf_real_t angle = gyrNorm * coeffs->gyrTs;
-    if (gyrNorm > EPS) {
-        // sin cos can be replaced by arm_sin_f32 and arm_cos_f32 from CMSIS-DSP
-#if USE_CMSIS_DSP
-        vqf_real_t s, c;
-        arm_sin_cos_f32(angle*(vqf_real_t)(180.0f/M_PIf/2), &s, &c);
-        s /= gyrNorm;
-#else
-        vqf_real_t c = cosf(angle/2);
-        vqf_real_t s = sinf(angle/2)/gyrNorm;
-#endif
-        vqf_real_t gyrStepQuat[4] = {c, s*gyrNoBias[0], s*gyrNoBias[1], s*gyrNoBias[2]};
+    // 2nd-order trapezoidal + Bortz coning-compensated rotation vector:
+    //   dtheta = 0.5 * (w_{k-1} + w_k) * Ts + (1/12) * (w_{k-1} x w_k) * Ts^2
+    // Eliminates coning drift during rapid oscillatory/circular motions (dancing, twisting).
+    vqf_real_t Ts = coeffs->gyrTs;
+    vqf_real_t dtheta[3];
+    if (state->hasPrevGyr) {
+        const vqf_real_t *p = state->prevGyr;
+        vqf_real_t halfTs = 0.5f * Ts;
+        vqf_real_t coningScale = (1.0f / 12.0f) * Ts * Ts;
+        dtheta[0] = (p[0] + gyrNoBias[0]) * halfTs + (p[1]*gyrNoBias[2] - p[2]*gyrNoBias[1]) * coningScale;
+        dtheta[1] = (p[1] + gyrNoBias[1]) * halfTs + (p[2]*gyrNoBias[0] - p[0]*gyrNoBias[2]) * coningScale;
+        dtheta[2] = (p[2] + gyrNoBias[2]) * halfTs + (p[0]*gyrNoBias[1] - p[1]*gyrNoBias[0]) * coningScale;
+    } else {
+        dtheta[0] = gyrNoBias[0] * Ts;
+        dtheta[1] = gyrNoBias[1] * Ts;
+        dtheta[2] = gyrNoBias[2] * Ts;
+        state->hasPrevGyr = true;
+    }
+    state->prevGyr[0] = gyrNoBias[0];
+    state->prevGyr[1] = gyrNoBias[1];
+    state->prevGyr[2] = gyrNoBias[2];
+
+    // Exact small-angle Taylor quaternion step (avoids arm_sin_cos_f32 bin-0 LUT interpolation bias)
+    vqf_real_t angle2 = dtheta[0]*dtheta[0] + dtheta[1]*dtheta[1] + dtheta[2]*dtheta[2];
+    if (angle2 > (EPS * EPS)) {
+        vqf_real_t c, k;
+        if (angle2 < 0.01f) { // |angle| < 0.1 rad (~2300 deg/s @ 400 Hz): 4th-order Taylor exact to <1e-10
+            vqf_real_t h2 = 0.25f * angle2;
+            c = 1.0f - h2 * (0.5f - h2 * (1.0f / 24.0f));
+            k = 0.5f * (1.0f - h2 * ((1.0f / 6.0f) - h2 * (1.0f / 120.0f)));
+        } else {
+            vqf_real_t angle = VQF_SQRT(angle2);
+            c = cosf(0.5f * angle);
+            k = sinf(0.5f * angle) / angle;
+        }
+        vqf_real_t gyrStepQuat[4] = {c, k*dtheta[0], k*dtheta[1], k*dtheta[2]};
         quatMultiply(state->gyrQuat, gyrStepQuat, state->gyrQuat);
         normalize(state->gyrQuat, 4);
     }
@@ -908,6 +930,8 @@ void setMagDistRejectionEnabled(vqf_params_t *const params, vqf_state_t *const s
     state->magCandidateT = 0.0;
     vqf_fill_double(state->magNormDipLpState, 2*2, NaN);
     // std::fill(state->magNormDipLpState, state->magNormDipLpState + 2*2, NaN);
+    vqf_fill_real(state->prevGyr, 3, 0);
+    state->hasPrevGyr = false;
 }
 
 void setTauAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs, vqf_real_t tauAcc)
@@ -1010,6 +1034,8 @@ void resetState(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs
     // std::fill(state->magNormDip, state->magNormDip + 2, 0);
     vqf_fill_double(state->magNormDipLpState, 2*2, NaN);
     // std::fill(state->magNormDipLpState, state->magNormDipLpState + 2*2, NaN);
+    vqf_fill_real(state->prevGyr, 3, 0);
+    state->hasPrevGyr = false;
 }
 
 void setup(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs)

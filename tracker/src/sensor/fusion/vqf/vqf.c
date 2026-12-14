@@ -22,6 +22,7 @@
 */
 #include "globals.h"
 #include "util.h"
+#include "system/system.h"
 
 #include "sensor/sensors_enum.h"
 #include "../src/vqf.h" // conflicting with vqf.h in local path
@@ -29,7 +30,9 @@
 #include "../vqf/vqf.h" // conflicting with vqf.h in vqf-c
 #include "sensor/fusion/fusion_none.h"
 
+#include <math.h>
 #include <stddef.h>
+#include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
 
 #ifndef DEG_TO_RAD
@@ -49,6 +52,232 @@ static vqf_state_t state;
 static vqf_coeffs_t coeffs;
 
 static float last_a[3] = {0};
+
+// Passive online gyro thermal-bias model: b_thermal(T) = slope * (T - t_ref) (deg/s).
+// Learns d(bias)/dT automatically during stable VQF rest intervals and applies bumpless
+// feed-forward compensation while moving to cut no-mag yaw drift during body warmup.
+#define GYRO_TCAL_MAGIC 0x5443414CUL
+#define GYRO_TCAL_MAX_SLOPE 0.12f
+#define GYRO_TCAL_MAX_OFFSET 1.5f
+#define GYRO_TCAL_MIN_SPAN_C 2.5f
+
+struct gyro_tcal_data {
+	uint32_t magic;
+	uint8_t slope_valid;
+	uint8_t reserved[3];
+	float t_ref;
+	float slope[3];
+	float sum_w;
+	float sum_t;
+	float sum_tt;
+	float sum_b[3];
+	float sum_tb[3];
+	float t_min;
+	float t_max;
+};
+
+static struct gyro_tcal_data tcal;
+static bool tcal_loaded = false;
+static bool tcal_dirty = false;
+static float tcal_temp_ema = 25.0f;
+static bool tcal_temp_valid = false;
+static int64_t tcal_last_temp_ms = 0;
+static int64_t tcal_rest_start_ms = 0;
+static int64_t tcal_last_learn_ms = 0;
+static int64_t tcal_last_save_ms = 0;
+static float tcal_last_learn_temp = 0.0f;
+static float tcal_offset[3] = {0};
+
+static void tcal_update_offset_from_temp(void)
+{
+	if (!tcal_temp_valid || !tcal.slope_valid) {
+		tcal_offset[0] = 0.0f;
+		tcal_offset[1] = 0.0f;
+		tcal_offset[2] = 0.0f;
+		return;
+	}
+	float dt = tcal_temp_ema - tcal.t_ref;
+	for (int i = 0; i < 3; i++) {
+		float off = tcal.slope[i] * dt;
+		tcal_offset[i] = CLAMP(off, -GYRO_TCAL_MAX_OFFSET, GYRO_TCAL_MAX_OFFSET);
+	}
+}
+
+static void tcal_load_once(void)
+{
+	if (tcal_loaded)
+		return;
+	tcal_loaded = true;
+	memset(&tcal, 0, sizeof(tcal));
+	sys_read(MAIN_GYRO_TCAL_ID, &tcal, sizeof(tcal));
+	bool ok = (tcal.magic == GYRO_TCAL_MAGIC) &&
+		isfinite(tcal.t_ref) && tcal.t_ref >= 5.0f && tcal.t_ref <= 70.0f &&
+		isfinite(tcal.sum_w) && tcal.sum_w >= 0.0f && tcal.sum_w <= 100.0f &&
+		isfinite(tcal.sum_t) && isfinite(tcal.sum_tt) &&
+		isfinite(tcal.t_min) && isfinite(tcal.t_max);
+	for (int i = 0; ok && i < 3; i++) {
+		if (!isfinite(tcal.slope[i]) || fabsf(tcal.slope[i]) > GYRO_TCAL_MAX_SLOPE ||
+		    !isfinite(tcal.sum_b[i]) || !isfinite(tcal.sum_tb[i])) {
+			ok = false;
+		}
+	}
+	if (!ok) {
+		memset(&tcal, 0, sizeof(tcal));
+		tcal.magic = GYRO_TCAL_MAGIC;
+	}
+	tcal_update_offset_from_temp();
+}
+
+static void tcal_save_if_dirty(bool force)
+{
+	if (!tcal_dirty)
+		return;
+	int64_t now = k_uptime_get();
+	if (!force && tcal_last_save_ms != 0 && (now - tcal_last_save_ms) < 300000)
+		return;
+	tcal.magic = GYRO_TCAL_MAGIC;
+	sys_write(MAIN_GYRO_TCAL_ID, NULL, &tcal, sizeof(tcal));
+	tcal_last_save_ms = now;
+	tcal_dirty = false;
+}
+
+void vqf_reanchor_tcal(void)
+{
+	tcal_load_once();
+	// Keep learned physical thermal slope d(bias)/dT, but re-anchor reference temp to current temp
+	// and clear OLS accumulators after a fresh manual ZRO calibration.
+	if (tcal_temp_valid)
+		tcal.t_ref = tcal_temp_ema;
+	tcal.sum_w = 0.0f;
+	tcal.sum_t = 0.0f;
+	tcal.sum_tt = 0.0f;
+	memset(tcal.sum_b, 0, sizeof(tcal.sum_b));
+	memset(tcal.sum_tb, 0, sizeof(tcal.sum_tb));
+	tcal.t_min = tcal.t_ref;
+	tcal.t_max = tcal.t_ref;
+	tcal_rest_start_ms = 0;
+	tcal_last_learn_ms = 0;
+	tcal_update_offset_from_temp();
+	tcal_dirty = true;
+	tcal_save_if_dirty(true);
+}
+
+void vqf_reset_tcal(void)
+{
+	memset(&tcal, 0, sizeof(tcal));
+	tcal.magic = GYRO_TCAL_MAGIC;
+	tcal_loaded = true;
+	tcal_rest_start_ms = 0;
+	tcal_last_learn_ms = 0;
+	tcal_offset[0] = 0.0f;
+	tcal_offset[1] = 0.0f;
+	tcal_offset[2] = 0.0f;
+	tcal_dirty = true;
+	tcal_save_if_dirty(true);
+}
+
+void vqf_update_temp(float temp_c)
+{
+	if (!isfinite(temp_c) || temp_c < 5.0f || temp_c > 70.0f)
+		return;
+	tcal_load_once();
+
+	int64_t now = k_uptime_get();
+	if (!tcal_temp_valid) {
+		tcal_temp_ema = temp_c;
+		tcal_temp_valid = true;
+		tcal_last_temp_ms = now;
+		tcal_update_offset_from_temp();
+		return;
+	}
+
+	float dt_s = (float)(now - tcal_last_temp_ms) * 0.001f;
+	tcal_last_temp_ms = now;
+	float alpha = CLAMP(dt_s / 5.0f, 0.001f, 0.25f);
+	tcal_temp_ema += alpha * (temp_c - tcal_temp_ema);
+	tcal_update_offset_from_temp();
+
+	if (!getRestDetected(&state)) {
+		tcal_rest_start_ms = 0;
+		return;
+	}
+	if (tcal_rest_start_ms == 0) {
+		tcal_rest_start_ms = now;
+		return;
+	}
+	if ((now - tcal_rest_start_ms) < 3000)
+		return;
+
+	bool due = (tcal_last_learn_ms == 0) ||
+		((now - tcal_last_learn_ms) >= 20000) ||
+		(fabsf(tcal_temp_ema - tcal_last_learn_temp) >= 0.5f);
+	if (!due)
+		return;
+
+	float total_b[3];
+	const float rad_to_deg = 180.0f / (float)M_PI;
+	for (int i = 0; i < 3; i++) {
+		total_b[i] = tcal_offset[i] + state.bias[i] * rad_to_deg;
+		if (!isfinite(total_b[i]) || fabsf(total_b[i]) > 3.0f)
+			return;
+	}
+
+	tcal_last_learn_ms = now;
+	tcal_last_learn_temp = tcal_temp_ema;
+
+	if (tcal.sum_w <= 0.0f) {
+		if (!tcal.slope_valid)
+			tcal.t_ref = tcal_temp_ema;
+		tcal.t_min = tcal_temp_ema;
+		tcal.t_max = tcal_temp_ema;
+	} else {
+		if (tcal_temp_ema < tcal.t_min)
+			tcal.t_min = tcal_temp_ema;
+		if (tcal_temp_ema > tcal.t_max)
+			tcal.t_max = tcal_temp_ema;
+	}
+
+	// Gentle forgetting so the linear model stays bounded and adapts over time
+	if (tcal.sum_w >= 48.0f) {
+		const float decay = 0.95f;
+		tcal.sum_w *= decay;
+		tcal.sum_t *= decay;
+		tcal.sum_tt *= decay;
+		for (int i = 0; i < 3; i++) {
+			tcal.sum_b[i] *= decay;
+			tcal.sum_tb[i] *= decay;
+		}
+	}
+
+	float dt = tcal_temp_ema - tcal.t_ref;
+	tcal.sum_w += 1.0f;
+	tcal.sum_t += dt;
+	tcal.sum_tt += dt * dt;
+	for (int i = 0; i < 3; i++) {
+		tcal.sum_b[i] += total_b[i];
+		tcal.sum_tb[i] += dt * total_b[i];
+	}
+	tcal_dirty = true;
+
+	if (tcal.sum_w >= 4.0f && (tcal.t_max - tcal.t_min) >= GYRO_TCAL_MIN_SPAN_C) {
+		float denom = tcal.sum_w * tcal.sum_tt - tcal.sum_t * tcal.sum_t;
+		if (denom > 1.0f) {
+			tcal.slope_valid = 1;
+			for (int i = 0; i < 3; i++) {
+				float new_slope = (tcal.sum_w * tcal.sum_tb[i] - tcal.sum_t * tcal.sum_b[i]) / denom;
+				new_slope = CLAMP(new_slope, -GYRO_TCAL_MAX_SLOPE, GYRO_TCAL_MAX_SLOPE);
+				float old_off = tcal_offset[i];
+				float new_off = CLAMP(new_slope * dt, -GYRO_TCAL_MAX_OFFSET, GYRO_TCAL_MAX_OFFSET);
+				// Bumpless transfer: shift VQF's residual bias so net corrected gyro stays continuous
+				state.bias[i] -= (new_off - old_off) * (float)DEG_TO_RAD;
+				tcal.slope[i] = new_slope;
+				tcal_offset[i] = new_off;
+			}
+		}
+	}
+
+	tcal_save_if_dirty(false);
+}
 
 void vqf_update_sensor_ids(int imu)
 {
@@ -81,10 +310,12 @@ static void set_params()
 	if (imu_id == IMU_ICM45686 || imu_id == IMU_ICM45688 || imu_id == IMU_LSM6DSV || imu_id == IMU_ISM330BX)
 	{
 		params.tauAcc = 3.5f;
+		params.biasClip = 2.0f;
+		params.biasForgettingTime = 300.0f;
 		params.biasSigmaInit = 0.8f;
 		params.biasSigmaMotion = 0.2f;
 		params.biasSigmaRest = 0.03f;
-		params.biasVerticalForgettingFactor = IS_ENABLED(CONFIG_SENSOR_USE_MAG) ? 0.001f : 0.0002f;
+		params.biasVerticalForgettingFactor = IS_ENABLED(CONFIG_SENSOR_USE_MAG) ? 0.001f : 0.0001f;
 		params.restFilterTau = 0.6f;
 		params.restMinT = 2.0f;
 		params.restThGyr = 0.70f;
@@ -95,12 +326,14 @@ static void set_params()
 void vqf_init(float g_time, float a_time, float m_time)
 {
 	set_params();
+	tcal_load_once();
 	initVqf(&params, &state, &coeffs, g_time, a_time, m_time);
 }
 
 void vqf_load(const void *data)
 {
 	set_params();
+	tcal_load_once();
 	float ts[3];
 	memcpy(ts, (const uint8_t *)data + VQF_SAVED_STATE_SIZE, sizeof(ts));
 	initVqf(&params, &state, &coeffs, ts[0], ts[1], ts[2]);
@@ -109,6 +342,7 @@ void vqf_load(const void *data)
 
 void vqf_save(void *data)
 {
+	tcal_save_if_dirty(true);
 	float ts[3] = {coeffs.gyrTs, coeffs.accTs, coeffs.magTs};
 	memcpy(data, &state, VQF_SAVED_STATE_SIZE);
 	memcpy((uint8_t *)data + VQF_SAVED_STATE_SIZE, ts, sizeof(ts));
@@ -118,9 +352,9 @@ void vqf_update_gyro(float *g, float time)
 {
 	// TODO: time unused?
 	float g_rad[3] = {0};
-	// g is in deg/s, convert to rad/s
+	// g is in deg/s; apply online thermal bias compensation then convert to rad/s
 	for (int i = 0; i < 3; i++)
-		g_rad[i] = g[i] * DEG_TO_RAD;
+		g_rad[i] = (g[i] - tcal_offset[i]) * DEG_TO_RAD;
 	updateGyr(&params, &state, &coeffs, g_rad);
 }
 
@@ -156,6 +390,8 @@ void vqf_update(float *g, float *a, float *m, float time)
 void vqf_get_gyro_bias(float *g_off)
 {
 	getBiasEstimate(&state, &coeffs, g_off);
+	for (int i = 0; i < 3; i++)
+		g_off[i] += tcal_offset[i] * (float)DEG_TO_RAD;
 }
 
 void vqf_set_gyro_bias(float *g_off)

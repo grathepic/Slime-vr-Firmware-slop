@@ -130,7 +130,7 @@ static int sensor_scan(void);
 static int sensor_init(void);
 static void sensor_loop(void);
 static struct k_thread sensor_thread_id;
-static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 1024);
+static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 1536);
 
 K_THREAD_DEFINE(sensor_init_thread_id, 256, sensor_request_scan, true, NULL, NULL, SENSOR_REQUEST_SCAN_THREAD_PRIORITY, 0, 0);
 //crashing on nrf54l at 256
@@ -846,11 +846,13 @@ void sensor_loop(void)
 			// TODO: on any errors set main_ok false and skip (make functions return nonzero)
 
 			// Read IMU temperature
-			err = sensor_imu->temp_read(&temp); // TODO: use as calibration data
+			err = sensor_imu->temp_read(&temp);
 			if (!err)
 			{
 				last_temp_time = k_uptime_get();
 				connection_update_sensor_temp(temp);
+				if (fusion_id == FUSION_VQF)
+					vqf_update_temp(temp);
 			}
 
 			// Read IMU (FIFO) using static buffer (avoids ~166Hz heap alloc/free and NULL-deref risk)
@@ -1080,8 +1082,8 @@ void sensor_loop(void)
 
 			sensor_update_sensor_state();
 
-			// Update orientation
-			bool send_quat_data = !q_epsilon(q, last_q, 0.001);
+			// Update orientation (tighter 0.0002 ~= 0.023 deg deadzone eliminates slow-motion micro-stepping)
+			bool send_quat_data = !q_epsilon(q, last_q, 0.0002);
 			bool send_lin_accel_data = !v_epsilon(lin_a, last_lin_a, 0.05);
 			if (send_quat_data || send_lin_accel_data)
 			{

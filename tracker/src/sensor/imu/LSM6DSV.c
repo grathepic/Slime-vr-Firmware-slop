@@ -37,8 +37,13 @@ int lsm_init(float clock_rate, float accel_time, float gyro_time, float *accel_a
 {
 	// setup interface for SPI
 	sensor_interface_spi_configure(SENSOR_INTERFACE_DEV_IMU, MHZ(10), 0);
-	int err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL6, gyro_fs); // set gyro FS
-	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL8, accel_fs); // set accel FS
+	// Enable hardware digital LPFs to reject strap vibration & foot-stomp aliasing:
+	// - Gyro LPF1: LPF1_G_BW = 0x2 (LIGHT, ~94.5 Hz cutoff @ 480 Hz ODR), enabled via CTRL7.LPF1_G_EN
+	// - Accel LPF2: HP_LPF2_XL_BW = 0x1 (ODR/10 = 24 Hz @ 240 Hz ODR), enabled via CTRL9.LPF2_XL_EN
+	int err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL6, (0x02 << 4) | gyro_fs);
+	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL7, 0x01); // LPF1_G_EN = 1
+	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL8, (0x01 << 5) | accel_fs);
+	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL9, 0x08); // LPF2_XL_EN = 1
 	if (err)
 		LOG_ERR("Communication error");
 	last_accel_mode = 0xff;

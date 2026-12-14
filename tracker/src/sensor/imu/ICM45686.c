@@ -34,6 +34,9 @@ LOG_MODULE_REGISTER(ICM45686, LOG_LEVEL_DBG);
 
 #define IREG_ACCESS_GAP_US 10
 
+int icm45_bank_write_byte(const uint8_t bank, const uint8_t reg, const uint8_t value);
+int icm45_bank_read(const uint8_t bank, const uint8_t reg, uint8_t *buf, uint32_t num_bytes);
+
 int icm45_init(float clock_rate, float accel_time, float gyro_time, float *accel_actual_time, float *gyro_actual_time)
 {
 	// setup interface for SPI (no-op if using I2C)
@@ -70,6 +73,19 @@ int icm45_init(float clock_rate, float accel_time, float gyro_time, float *accel
 	ireg_buf[1] = ICM45686_SREG_CTRL;
 	ireg_buf[2] = 0x02; // set big endian
 	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3);
+	k_busy_wait(IREG_ACCESS_GAP_US);
+
+	// Enable hardware UI anti-aliasing LPFs to reject strap vibration & foot-stomp aliasing:
+	// - Gyro UI LPF: ODR/4 (~102 Hz @ 409.6 Hz ODR), preserving upper bits (e.g. gyro_ois_hpf1_byp)
+	// - Accel UI LPF: ODR/8 (~25.6 Hz @ 204.8 Hz ODR)
+	uint8_t sys1_172 = 0;
+	if (icm45_bank_read(ICM45686_IPREG_SYS1, ICM45686_IPREG_SYS1_REG_172, &sys1_172, 1) == 0) {
+		k_busy_wait(IREG_ACCESS_GAP_US);
+		sys1_172 = (sys1_172 & ~0x07) | 0x01; // GYRO_UI_LPFBW_DIV_4
+		err |= icm45_bank_write_byte(ICM45686_IPREG_SYS1, ICM45686_IPREG_SYS1_REG_172, sys1_172);
+		k_busy_wait(IREG_ACCESS_GAP_US);
+	}
+	err |= icm45_bank_write_byte(ICM45686_IPREG_SYS2, ICM45686_IPREG_SYS2_REG_131, 0x02); // ACCEL_UI_LPFBW_DIV_8
 	k_busy_wait(IREG_ACCESS_GAP_US);
 
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG0, 0x80 | 0b000111); // set FIFO stop-on-full mode, set FIFO depth to 2K bytes (see AN-000364)

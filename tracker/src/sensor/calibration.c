@@ -29,6 +29,7 @@
 #include "sensors_enum.h"
 #include "magneto/magneto1_4.h"
 #include "imu/BMI270.h"
+#include "fusion/vqf/vqf.h"
 
 #include "calibration.h"
 
@@ -202,6 +203,7 @@ void sensor_calibration_clear(float *a_bias, float *g_bias, bool write)
 		LOG_INF("Clearing stored calibration data");
 		sys_write(MAIN_ACCEL_BIAS_ID, retained->accelBias, a_bias, sizeof(accelBias));
 		sys_write(MAIN_GYRO_BIAS_ID, retained->gyroBias, g_bias, sizeof(gyroBias));
+		vqf_reset_tcal();
 	}
 
 	sensor_fusion_invalidate();
@@ -403,6 +405,7 @@ static void sensor_calibrate_imu()
 		LOG_INF("Applying calibration");
 		memcpy(accelBias, a_bias, sizeof(accelBias));
 		memcpy(gyroBias, g_bias, sizeof(gyroBias));
+		vqf_reanchor_tcal();
 		sensor_fusion_invalidate(); // only invalidate fusion if calibration was successful
 	}
 	sys_write(MAIN_ACCEL_BIAS_ID, retained->accelBias, accelBias, sizeof(accelBias));

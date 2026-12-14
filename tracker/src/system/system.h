@@ -19,6 +19,7 @@
 #define SETTINGS_ID 30
 
 #define MAIN_SENSOR_DATA_ID 31
+#define MAIN_GYRO_TCAL_ID 32
 
 int sys_get_die_temperature(float *ptr);
 

@@ -538,16 +538,16 @@ bool connection_process(void)
 		last_mag_time = k_uptime_get();
 		connection_write_packet_4();
 	}
-	// if time for info and precise quat not needed
-	else if (quat_update_time && !send_precise_quat && k_uptime_get() - last_info_time > 100)
+	// Send battery/temp packet_2 at 1 Hz during motion so ~98% of motion packets use full-precision Q15 packet_1
+	else if (quat_update_time && !send_precise_quat && k_uptime_get() - last_info_time > 1000)
 	{
 		quat_update_time = 0;
 		last_quat_time = k_uptime_get();
 		last_info_time = k_uptime_get();
 		connection_write_packet_2();
 	}
-	// if time for info2 and precise quat not needed
-	else if (quat_update_time && !send_precise_quat && k_uptime_get() - last_info2_time > 100)
+	// Send button/sleep packet_7 immediately when a button event is active, otherwise at 1 Hz
+	else if (quat_update_time && !send_precise_quat && k_uptime_get() - last_info2_time > (tracker_button ? 100 : 1000))
 	{
 		quat_update_time = 0;
 		last_quat_time = k_uptime_get();
@@ -566,12 +566,12 @@ bool connection_process(void)
 		last_status_time = k_uptime_get();
 		connection_write_packet_3();
 	}
-	else if (server_protocol < P_VERSION_TRANSITIONAL && k_uptime_get() - last_info_time > 500)
+	else if (k_uptime_get() - last_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
 	{
 		last_info_time = k_uptime_get();
 		connection_write_packet_0();
 	}
-	else if (k_uptime_get() - last_info2_time > 100)
+	else if (k_uptime_get() - last_info2_time > (tracker_button ? 100 : 1000))
 	{
 		last_info2_time = k_uptime_get();
 		connection_write_packet_6();

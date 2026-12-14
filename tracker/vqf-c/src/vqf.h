@@ -466,6 +466,12 @@ typedef struct vqf_state_s {
      * @brief Internal low-pass filter state for the current norm and dip angle.
      */
     vqf_double_t magNormDipLpState[2*2];
+    /**
+     * @brief Previous bias-corrected gyroscope sample (rad/s) for 2nd-order Bortz coning integration.
+     * Placed after magRefNorm so VQF_SAVED_STATE_SIZE (6D retained snapshot) remains unchanged.
+     */
+    vqf_real_t prevGyr[3];
+    bool hasPrevGyr;
 } vqf_state_t;
 
 /**

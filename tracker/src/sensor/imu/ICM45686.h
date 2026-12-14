@@ -80,10 +80,15 @@
 #define ICM45686_ACCEL_WOM_Y_THR           0x7F
 #define ICM45686_ACCEL_WOM_Z_THR           0x80
 
+// User Bank IPREG_SYS1
+#define ICM45686_IPREG_SYS1                0xA4 // MSB
+#define ICM45686_IPREG_SYS1_REG_172        0xAC // GYRO_UI_LPFBW_SEL [2:0]
+
 // User Bank IPREG_SYS2
 #define ICM45686_IPREG_SYS2                0xA5 // MSB
 
 #define ICM45686_IPREG_SYS2_REG_129        0x81
+#define ICM45686_IPREG_SYS2_REG_131        0x83 // ACCEL_UI_LPFBW_SEL [2:0]
 
 /*
 Burst-write and burst-read operations are not supported when accessing IREGs from the host.
