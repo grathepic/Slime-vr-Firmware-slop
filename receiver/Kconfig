@@ -1,0 +1,72 @@
+#
+# Copyright (c) 2020 Nordic Semiconductor
+#
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+#
+
+choice
+	prompt "Status LED color mapping"
+    default LED_TRI_COLOR
+
+config LED_RGB_COLOR
+    bool "Use RGB color mapping"
+    help
+        Use RGB or RG color mapping for LED status if available.
+
+config LED_TRI_COLOR
+    bool "Use default color mapping"
+    help
+        Use the default color mapping for LED status.
+
+endchoice
+
+menu "Status LED default status color"
+    depends on LED_RGB_COLOR
+
+config LED_DEFAULT_COLOR_R
+    int "Red value"
+    range 0 10000
+    default 4000
+    depends on LED_RGB_COLOR
+    help
+        Red color for default status.
+        Valid range is 0 to 10000.
+
+config LED_DEFAULT_COLOR_G
+    int "Green value"
+    range 0 10000
+    default 6000
+    depends on LED_RGB_COLOR
+    help
+        Green color for default status.
+        Valid range is 0 to 10000.
+
+config LED_DEFAULT_COLOR_B
+    int "Blue value"
+    range 0 10000
+    default 0
+    depends on LED_RGB_COLOR
+    help
+        Blue color for default status.
+        Valid range is 0 to 10000.
+
+endmenu
+
+config RADIO_TX_POWER
+    int "Radio output power (dBm)"
+    default 8
+    help
+        Radio output power level.
+        A lower value may reduce power consumption.
+
+config ESB_CHANNEL
+    int "Initial ESB channel"
+    range 0 100
+    default 50
+    help
+        ESB channel frequency used on initialization.
+
+config BTF_DUT
+    bool "Test mode for certification"
+
+source "Kconfig.zephyr"

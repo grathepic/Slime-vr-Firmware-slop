@@ -1,0 +1,43 @@
+# Copyright (c) 2024 Nordic Semiconductor ASA
+# SPDX-License-Identifier: Apache-2.0
+
+CONFIG_ARM_MPU=y
+CONFIG_HW_STACK_PROTECTION=y
+
+CONFIG_USB_DEVICE_STACK=y
+CONFIG_USB_DEVICE_MANUFACTURER="Macroplastics"
+CONFIG_USB_DEVICE_PRODUCT="Fuimini V2"
+
+CONFIG_BATTERY_USE_REG_BUCK_MAPPING=y
+CONFIG_LED_TRI_COLOR=y
+CONFIG_SENSOR_ROTATION_0=y
+
+# Preserve exact b30 / Macroplastics User Manual UX:
+# - Multi-press actions: 2x Calibrate, 3x Pair, 4x DFU Update mode
+# - 6-hour active shutdown timeout (matches v2-b30.uf2)
+CONFIG_USER_EXTRA_ACTIONS=y
+CONFIG_SHUTDOWN_ON_ACTIVE_TIMEOUT=y
+CONFIG_ACTIVE_TIMEOUT_DELAY=21600000
+
+# No magnetometer populated on Fuimini V2
+CONFIG_SENSOR_USE_MAG=n
+
+# LSM6DSV does not use external 32.768 kHz CLKIN on INT2; keep oscillator off to save power
+CONFIG_USE_SENSOR_CLOCK=n
+
+# 400 Hz gyro ODR (matches v2-b30.uf2) + higher full-scale to prevent clipping during fast VRChat motion
+CONFIG_SENSOR_GYRO_ODR=400
+CONFIG_SENSOR_ACCEL_FS=8
+CONFIG_SENSOR_GYRO_FS=2000
+
+# Enable hardware INT1 (P0.30) for DRDY FIFO threshold interrupts + Wake-on-Motion sleep
+CONFIG_USE_IMU_WAKE_UP=y
+CONFIG_USE_IMU_TIMEOUT=y
+
+# Fuimini V2 uses P0.00 (XL1) as LED 3.3V LDO enable (no LFCLK XTAL populated).
+# Synthesize LFCLK from the 32 MHz HFXO crystal for accurate TDMA timing.
+CONFIG_CLOCK_SOURCE_LFCLK_SYNTH=y
+
+# Generate for Adafruit UF2 bootloader flashing
+CONFIG_BUILD_OUTPUT_UF2=y
+CONFIG_FLASH_LOAD_OFFSET=0x1000

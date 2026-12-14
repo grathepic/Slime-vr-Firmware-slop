@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+board:
+  name: fuiminiv2_uf2
+  full_name: Macroplastics Fuimini V2
+  vendor: macroplastics
+  socs:
+    - name: nrf52833

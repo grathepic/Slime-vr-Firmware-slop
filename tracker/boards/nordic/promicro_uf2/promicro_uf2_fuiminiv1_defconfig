@@ -1,0 +1,37 @@
+# Copyright (c) 2024 Nordic Semiconductor ASA
+# SPDX-License-Identifier: Apache-2.0
+
+CONFIG_ARM_MPU=y
+CONFIG_HW_STACK_PROTECTION=y
+
+CONFIG_USB_DEVICE_STACK=y
+CONFIG_USB_DEVICE_MANUFACTURER="SlimeVR"
+CONFIG_USB_DEVICE_PRODUCT="SlimeNRF Tracker ProMicro"
+
+CONFIG_BATTERY_USE_REG_LDO_MAPPING=y
+CONFIG_SENSOR_ROTATION_0=y
+
+# Preserve exact b30 / Macroplastics User Manual UX:
+# - Multi-press actions: 2x Calibrate, 3x Pair, 4x DFU Update mode
+# - 6-hour active shutdown timeout (matches b30-beta-v1.uf2)
+CONFIG_USER_EXTRA_ACTIONS=y
+CONFIG_SHUTDOWN_ON_ACTIVE_TIMEOUT=y
+CONFIG_ACTIVE_TIMEOUT_DELAY=21600000
+
+# No magnetometer populated on Fuimini V1
+CONFIG_SENSOR_USE_MAG=n
+
+# External 32.768 kHz oscillator on P0.29 feeds ICM-45686 CLKIN
+CONFIG_USE_SENSOR_CLOCK=y
+
+# 400 Hz gyro ODR (matches b30-beta-v1.uf2) + higher full-scale to prevent clipping during fast VRChat motion
+CONFIG_SENSOR_GYRO_ODR=400
+CONFIG_SENSOR_ACCEL_FS=8
+CONFIG_SENSOR_GYRO_FS=2000
+
+# Generate for Adafruit UF2 bootloader flashing
+CONFIG_BUILD_OUTPUT_UF2=y
+CONFIG_FLASH_LOAD_OFFSET=0x1000
+
+# Use passive 32.768 kHz XTAL on SuperMini nRF52840 for TDMA
+CONFIG_CLOCK_SOURCE_LFCLK_XTAL=y

@@ -1,0 +1,162 @@
+name: Build Improved SlimeVR nRF Firmware
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  ZEPHYR_SDK_VERSION: "0.17.0"
+  ZEPHYR_TOOLCHAIN_VARIANT: zephyr
+
+jobs:
+  build:
+    name: Build Fuimini V1, Fuimini V2, and Holyiot-21017 Firmware
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          path: zephyr-workspace/app
+
+      - name: Resolve SDK Commit Hash
+        id: sdk
+        run: |
+          SDK_URL=$(yq -r '.manifest.projects[] | select(.name=="sdk-nrf") | .url' zephyr-workspace/app/west.yml)
+          SDK_REV=$(yq -r '.manifest.projects[] | select(.name=="sdk-nrf") | .revision' zephyr-workspace/app/west.yml)
+          SDK_HASH=$(git ls-remote "$SDK_URL" "$SDK_REV" | awk '{print $1}')
+          echo "hash=$SDK_HASH" >> "$GITHUB_OUTPUT"
+          echo "rev=$SDK_REV" >> "$GITHUB_OUTPUT"
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git cmake ninja-build gperf ccache dfu-util device-tree-compiler wget \
+            python3-dev python3-pip python3-setuptools python3-wheel python3-venv \
+            xz-utils file make gcc gcc-multilib g++-multilib libmagic1
+
+      - name: Cache Zephyr SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          key: zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+
+      - name: Install Zephyr SDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          wget -q "https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}/zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+          tar xf "zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz" -C ~/
+          rm -f "zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+
+      - name: Register Zephyr SDK
+        run: |
+          ~/zephyr-sdk-${ZEPHYR_SDK_VERSION}/setup.sh -c -t arm-zephyr-eabi
+
+      - name: Cache Python venv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: ~/.venv
+          key: venv-pip-${{ env.ZEPHYR_SDK_VERSION }}-${{ steps.sdk.outputs.hash }}
+
+      - name: Cache West Workspace
+        id: cache-west
+        uses: actions/cache@v4
+        with:
+          path: |
+            zephyr-workspace/.west
+            zephyr-workspace/zephyr
+            zephyr-workspace/nrf
+            zephyr-workspace/modules
+            zephyr-workspace/nrfxlib
+            zephyr-workspace/bootloader
+            zephyr-workspace/tools
+          key: west-workspace-${{ steps.sdk.outputs.hash }}
+
+      - name: Setup West and nRF Connect SDK
+        run: |
+          if [ ! -d "$HOME/.venv" ]; then
+            python3 -m venv "$HOME/.venv"
+            "$HOME/.venv/bin/pip" install --upgrade pip west ninja
+          fi
+          export PATH="$HOME/.venv/bin:$PATH"
+          echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
+
+          cd zephyr-workspace
+          if [ ! -d ".west" ]; then
+            west init -l app
+            west update --narrow -o=--depth=1
+          fi
+          west zephyr-export
+
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ]; then
+            "$HOME/.venv/bin/pip" install -r zephyr/scripts/requirements.txt
+          fi
+
+      - name: Build All Three Firmware Targets
+        run: |
+          export PATH="$HOME/.venv/bin:$PATH"
+          cd zephyr-workspace
+          APP_ROOT="$(pwd)/app"
+          OUT_DIR="$(pwd)/releases"
+          mkdir -p "$OUT_DIR"
+
+          copy_output() {
+            local build_dir="$1"
+            local app_name="$2"
+            local ext="$3"
+            local dest="$4"
+            if [ -f "${build_dir}/${app_name}/zephyr/zephyr.${ext}" ]; then
+              cp "${build_dir}/${app_name}/zephyr/zephyr.${ext}" "$dest"
+            elif [ -f "${build_dir}/zephyr/zephyr.${ext}" ]; then
+              cp "${build_dir}/zephyr/zephyr.${ext}" "$dest"
+            else
+              echo "ERROR: Could not find zephyr.${ext} in ${build_dir}" >&2
+              find "${build_dir}" -name "zephyr.*" >&2
+              exit 1
+            fi
+          }
+
+          echo "=== 1/3: Building Fuimini V1 (ICM-45686, promicro_uf2/nrf52840/fuiminiv1) ==="
+          west build \
+            --board promicro_uf2/nrf52840/fuiminiv1 \
+            --pristine=always "${APP_ROOT}/tracker" \
+            --build-dir build_fuiminiv1 \
+            -- \
+            -DNCS_TOOLCHAIN_VERSION=NONE \
+            -DBOARD_ROOT="${APP_ROOT}/tracker"
+          copy_output build_fuiminiv1 tracker uf2 "${OUT_DIR}/Fuimini_V1_ICM45686_Tracker.uf2"
+
+          echo "=== 2/3: Building Fuimini V2 (LSM6DSV, fuiminiv2_uf2/nrf52833) ==="
+          west build \
+            --board fuiminiv2_uf2/nrf52833 \
+            --pristine=always "${APP_ROOT}/tracker" \
+            --build-dir build_fuiminiv2 \
+            -- \
+            -DNCS_TOOLCHAIN_VERSION=NONE \
+            -DBOARD_ROOT="${APP_ROOT}/tracker"
+          copy_output build_fuiminiv2 tracker uf2 "${OUT_DIR}/Fuimini_V2_LSM6DSV_Tracker.uf2"
+
+          echo "=== 3/3: Building Holyiot-21017 Receiver (holyiot_21017/nrf52840) ==="
+          west build \
+            --board holyiot_21017/nrf52840 \
+            --pristine=always "${APP_ROOT}/receiver" \
+            --build-dir build_receiver \
+            -- \
+            -DNCS_TOOLCHAIN_VERSION=NONE \
+            -DBOARD_ROOT="${APP_ROOT}/receiver"
+          copy_output build_receiver receiver hex "${OUT_DIR}/Holyiot_21017_Receiver.hex"
+
+          cd "$OUT_DIR"
+          sha256sum *.uf2 *.hex > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload Firmware Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlimeVR-Improved-Firmware
+          path: zephyr-workspace/releases/*
+          if-no-files-found: error

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+
+identifier: fuiminiv2_uf2
+name: fuiminiv2_uf2
+vendor: macroplastics
+type: mcu
+arch: arm
+ram: 128
+flash: 512
+toolchain:
+  - zephyr
+  - gnuarmemb
+  - xtools

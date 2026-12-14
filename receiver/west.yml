@@ -1,0 +1,10 @@
+manifest:
+  version: "1.2"
+  projects:
+
+    # nRF-Connect SDK
+    - name: sdk-nrf
+      path: nrf
+      url: https://github.com/SlimeVR/sdk-nrf.git
+      revision: v3.1-slimevr
+      import: true
