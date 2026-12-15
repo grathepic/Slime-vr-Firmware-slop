@@ -85,8 +85,9 @@ int clocks_start(void)
 			LOG_ERR("Clock could not be started: %d", res);
 			return res;
 		}
-		if (err && ++fetch_attempts > 10) {
+		if (err && ++fetch_attempts > 50) {
 			LOG_WRN_ONCE("Unable to fetch Clock request result: %d", err);
+			onoff_cancel_or_release(clk_mgr, &clk_cli);
 			return err;
 		}
 	} while (err);
@@ -151,19 +152,25 @@ void clock_switch(nrf_clock_lfclk_t source) {
 	nrf_clock_lf_src_set(NRF_CLOCK, source);
 	nrf_clock_task_trigger(NRF_CLOCK, NRF_CLOCK_TASK_LFCLKSTART);
 
-	waited_us = 0;
-	while (!nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, NULL) && (waited_us < 5000)) {
-		k_busy_wait(100);
-		waited_us += 100;
+	irq_unlock(key);
+
+	// Wait outside irq_lock until the requested LFCLK source is actually active
+	// (passive 32.768 kHz XTAL on Fuimini V1 takes ~250 ms while hardware temporarily runs LFRC)
+	uint32_t waited_ms = 0;
+	while (waited_ms < 500) {
+		nrf_clock_lfclk_t active_src = NRF_CLOCK_LFCLK_RC;
+		if (nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, &active_src) && active_src == source) {
+			break;
+		}
+		k_msleep(5);
+		waited_ms += 5;
 	}
-	if (!nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, NULL)) {
-		LOG_ERR("Clock has not started!");
-		// TODO: silently continues
+	nrf_clock_lfclk_t active_src = NRF_CLOCK_LFCLK_RC;
+	if (!nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, &active_src) || active_src != source) {
+		LOG_ERR("Clock source %d has not started (active: %d)", source, active_src);
 	}
 
 	nrf_clock_event_clear(NRF_CLOCK, NRF_CLOCK_EVENT_LFCLKSTARTED);
-
-	irq_unlock(key);
 }
 
 // Switch to RC clock before shut down to avoid any problems with the bootloader

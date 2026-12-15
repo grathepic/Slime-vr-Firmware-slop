@@ -76,9 +76,18 @@ bool retained_validate(void)
 	return valid;
 }
 
+static K_MUTEX_DEFINE(retained_mutex);
+
 void retained_update(void)
 {
-	unsigned int key = irq_lock();
+	// Never hold irq_lock() across a ~1 KB crc32_ieee (~250-300 us at 64 MHz):
+	// masking RADIO_IRQ past 129 us hits Nordic ESB TIMER2 COMPARE2_STOP and
+	// permanently wedges esb_state in ESB_STATE_PTX_RX_ACK (-EBUSY / -16).
+	bool in_isr = k_is_in_isr();
+	if (!in_isr) {
+		k_mutex_lock(&retained_mutex, K_FOREVER);
+	}
+
 	uint64_t now = k_uptime_ticks();
 
 	retained->uptime_sum += (now - retained->uptime_latest);
@@ -88,5 +97,8 @@ void retained_update(void)
 				  RETAINED_CRC_OFFSET);
 
 	retained->crc = sys_cpu_to_le32(crc);
-	irq_unlock(key);
+
+	if (!in_isr) {
+		k_mutex_unlock(&retained_mutex);
+	}
 }

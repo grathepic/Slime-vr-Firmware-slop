@@ -11,7 +11,7 @@ static bool configured;
 LOG_MODULE_REGISTER(usb, LOG_LEVEL_INF);
 
 static void usb_init_thread(void);
-K_THREAD_DEFINE(usb_init_thread_id, 256, usb_init_thread, NULL, NULL, NULL, USB_INIT_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(usb_init_thread_id, 1024, usb_init_thread, NULL, NULL, NULL, USB_INIT_THREAD_PRIORITY, 0, 0);
 
 static void status_cb(enum usb_dc_status_code status, const uint8_t *param)
 {
@@ -46,6 +46,6 @@ static void status_cb(enum usb_dc_status_code status, const uint8_t *param)
 
 static void usb_init_thread(void)
 {
-	usb_enable(status_cb);
 	hid_init();
+	usb_enable(status_cb);
 }

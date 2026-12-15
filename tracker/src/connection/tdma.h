@@ -48,6 +48,8 @@ uint32_t tdma_get_slot(uint32_t timer);
 uint8_t tdma_get_window(uint32_t slot);
 bool tdma_is_dongle_window(uint32_t slot);
 void tdma_set_our_window(uint8_t window);
+uint8_t tdma_get_our_window(void);
+int32_t tdma_get_timer_offset(void);
 void tdma_update_timer_offset(int32_t diff);
 bool tdma_is_our_window();
 void tdma_tx_started();

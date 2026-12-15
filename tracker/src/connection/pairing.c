@@ -10,16 +10,26 @@
 
 LOG_MODULE_REGISTER(pairing, LOG_LEVEL_INF);
 
-static struct pairing_discovery* discovered_dongles = NULL;
+#define PAIRING_MAX_DONGLES 8
+
+static struct pairing_discovery discovered_dongles[PAIRING_MAX_DONGLES];
 static struct pairing_discovery current_pairing_dongle;
 static struct esb_payload tx_payload_pair = ESB_EMPTY_PAYLOAD(0, 16);
 static uint8_t paired_addr[8] = {0}; // Paired address bytes: <0> Is Paired | <1> Tracker Id | <2-8> Dongle Address
-static bool pairing_needs_saving = false;
+static volatile bool pairing_needs_saving = false;
+static volatile bool pairing_led_complete = false;
+
+static inline uint64_t pairing_read_u48_le(const uint8_t *p) {
+	uint64_t v = 0;
+	memcpy(&v, p, 6);
+	return v;
+}
 
 void prepare_pair_payload() {
-	uint64_t device_addr = *((uint64_t *) NRF_FICR->DEVICEADDR) & 0xFFFFFFFFFFFF;
+	uint64_t device_addr = pairing_read_u48_le((const uint8_t *)NRF_FICR->DEVICEADDR);
 	tx_payload_pair.pipe = 1;
 	tx_payload_pair.noack = false;
+	tx_payload_pair.length = 16;
 	tx_payload_pair.data[0] = 0;
 	tx_payload_pair.data[1] = ESB_PACKET_CONTROL_PAIR_REQEST;
 	tx_payload_pair.data[2] = 0;
@@ -48,9 +58,9 @@ bool pairing_find_dongles_to_pair() {
 	clocks_start();
     if(esb_initialize(false, true) != 0)
         return false;
-    if(discovered_dongles == NULL)
-        discovered_dongles = k_malloc(sizeof(struct pairing_discovery) * ESB_CHANNELS_AMOUNT);
-    memset(discovered_dongles, 0, sizeof(struct pairing_discovery) * ESB_CHANNELS_AMOUNT);
+    unsigned int key = irq_lock();
+    memset(discovered_dongles, 0, sizeof(discovered_dongles));
+    irq_unlock(key);
     // TODO Move PAIRING_FIND_DONGLES to CONFIG
     // Wait for any dongle for up to 30 seconds, but continue if we find any in the first 2 seconds
     while(esb_get_tracker_state() == PAIRING_FIND_DONGLES && start + ESB_SEARCH_TIMEOUT > k_uptime_get()) {
@@ -59,7 +69,7 @@ bool pairing_find_dongles_to_pair() {
         if(esb_wait_state_change(PAIRING_FIND_DONGLES, ESB_SEARCH_DONGLES_PAIRING)) {
             return true; // State changed, it's not our problem anymore
         }
-        for(int i = 0; i < ESB_CHANNELS_AMOUNT; ++i) {
+        for(int i = 0; i < PAIRING_MAX_DONGLES; ++i) {
             struct pairing_discovery* dg = &discovered_dongles[i];
             if(dg->dongle_hwid != 0 && (dg->flags & ESB_DONGLE_FLAG_ACCEPTS_NEW_TRACKERS) > 0) {
                 esb_set_tracker_state(PAIRING_PICK_DONGLE);
@@ -71,10 +81,10 @@ bool pairing_find_dongles_to_pair() {
 }
 
 void pairing_dongle_found(const struct esb_payload *payload) {
-    if(esb_get_tracker_state() == PAIRING_FIND_DONGLES && discovered_dongles != NULL) {
-        uint64_t dongle_hwid = *((uint64_t *) &payload->data[2]) & 0xFFFFFFFFFFFF;
+    if(esb_get_tracker_state() == PAIRING_FIND_DONGLES) {
+        uint64_t dongle_hwid = pairing_read_u48_le(&payload->data[2]);
         uint8_t channel = payload->data[8];
-        for(int i = 0; i < ESB_CHANNELS_AMOUNT; ++i) {
+        for(int i = 0; i < PAIRING_MAX_DONGLES; ++i) {
             struct pairing_discovery* dg = &discovered_dongles[i];
             if(dg->dongle_hwid == 0) {
                 dg->dongle_hwid = dongle_hwid;
@@ -99,12 +109,16 @@ void pairing_set_pair(uint64_t dongle_hwid, uint8_t tracker_id) {
 	memcpy(&paired_addr[2], &dongle_hwid, 6);
 	memcpy(retained->paired_addr, paired_addr, sizeof(paired_addr));
     pairing_needs_saving = true;
+    pairing_led_complete = true; // defer LED pm_device_action_run out of ESB ISR to esb_thread
 	LOG_INF("Pairing info set");
 	pairing_restore();
-    set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_PAIR);
 }
 
 void pairing_save_retained() {
+    if(pairing_led_complete) {
+        pairing_led_complete = false;
+        set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_PAIR);
+    }
     if(pairing_needs_saving) {
         pairing_needs_saving = false;
         sys_write(PAIRED_ID, retained->paired_addr, paired_addr, sizeof(paired_addr)); // Write new address and tracker id
@@ -112,7 +126,7 @@ void pairing_save_retained() {
 }
 
 uint64_t pairing_get_paired_dongle() {
-    return (*(uint64_t *) &retained->paired_addr[0] >> 16) & 0xFFFFFFFFFFFF;
+    return pairing_read_u48_le(&retained->paired_addr[2]);
 }
 
 void pairing_dongle_response(const struct esb_payload *payload) {
@@ -120,9 +134,9 @@ void pairing_dongle_response(const struct esb_payload *payload) {
         LOG_ERR("Response payload too short");
         return;
     }
-    uint64_t device_addr = *((uint64_t *) NRF_FICR->DEVICEADDR) & 0xFFFFFFFFFFFF;
-    uint64_t dongle_hwid = *((uint64_t *) &payload->data[3]) & 0xFFFFFFFFFFFF;
-    uint64_t tracker_hwid = *((uint64_t *) &payload->data[9]) & 0xFFFFFFFFFFFF;
+    uint64_t device_addr = pairing_read_u48_le((const uint8_t *)NRF_FICR->DEVICEADDR);
+    uint64_t dongle_hwid = pairing_read_u48_le(&payload->data[3]);
+    uint64_t tracker_hwid = pairing_read_u48_le(&payload->data[9]);
     uint8_t tracker_id = payload->data[2];
     LOG_INF("Dongle reponse: %012llX, %012llX, %d", dongle_hwid, tracker_hwid, tracker_id);
     if(esb_get_tracker_state() == PAIRING_PICK_DONGLE && current_pairing_dongle.dongle_hwid == dongle_hwid && tracker_hwid == device_addr) {
@@ -142,35 +156,43 @@ void pairing_dongle_response(const struct esb_payload *payload) {
 int compare_dongles(const void* a, const void* b) {
     const struct pairing_discovery* a_d = (const struct pairing_discovery*) a;
     const struct pairing_discovery* b_d = (const struct pairing_discovery*) b;
-    int flag_comp = (a_d->flags & ESB_DONGLE_FLAG_ACCEPTS_NEW_TRACKERS) - (b_d->flags & ESB_DONGLE_FLAG_ACCEPTS_NEW_TRACKERS);
+    // Prefer dongles accepting new trackers (1 before 0)
+    int flag_comp = ((b_d->flags & ESB_DONGLE_FLAG_ACCEPTS_NEW_TRACKERS) != 0) - ((a_d->flags & ESB_DONGLE_FLAG_ACCEPTS_NEW_TRACKERS) != 0);
     if(flag_comp != 0)
         return flag_comp;
-    flag_comp = (a_d->flags & ESB_DONGLE_FLAG_FORCE_PAIRING) - (b_d->flags & ESB_DONGLE_FLAG_FORCE_PAIRING);
+    // Prefer dongles in active force-pairing mode (1 before 0)
+    flag_comp = ((b_d->flags & ESB_DONGLE_FLAG_FORCE_PAIRING) != 0) - ((a_d->flags & ESB_DONGLE_FLAG_FORCE_PAIRING) != 0);
     if(flag_comp != 0)
         return flag_comp;
+    // Stronger signal (lower positive RSSI magnitude in dBm) first
     return (a_d->rssi > b_d->rssi) - (a_d->rssi < b_d->rssi);
 }
 
 bool pairing_pick_dongle_and_pair(void) {
     set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_PAIR);
+    struct pairing_discovery snapshot[PAIRING_MAX_DONGLES];
+    unsigned int key = irq_lock();
+    memcpy(snapshot, discovered_dongles, sizeof(snapshot));
+    irq_unlock(key);
+
     int members = 0;
-	for(; members < ESB_CHANNELS_AMOUNT; ++members) {
-        struct pairing_discovery* dg = &discovered_dongles[members];
+	for(; members < PAIRING_MAX_DONGLES; ++members) {
+        struct pairing_discovery* dg = &snapshot[members];
         if(dg->dongle_hwid == 0) {
             break;
         }
     }
     if(members != 0) {
-        qsort(discovered_dongles, members, sizeof(struct pairing_discovery), compare_dongles);
+        qsort(snapshot, members, sizeof(struct pairing_discovery), compare_dongles);
     }
     for(int i = 0; i < members; ++i) {
-        struct pairing_discovery* dg = &discovered_dongles[i];
+        struct pairing_discovery* dg = &snapshot[i];
         if(dg->dongle_hwid != 0) {
             LOG_INF("Found dongle %d: %012llX, signal %d, flags %x", i, dg->dongle_hwid, dg->rssi, dg->flags);
         }
     }
     for(int i = 0; i < members; ++i) {
-        struct pairing_discovery* dg = &discovered_dongles[i];
+        struct pairing_discovery* dg = &snapshot[i];
         if(dg->dongle_hwid != 0 && (dg->flags & ESB_DONGLE_FLAG_ACCEPTS_NEW_TRACKERS) > 0 && dg->rssi <= ESB_RSSI_PAIRING_SIGNAL_STRENGTH) {
             LOG_INF("Trying to pair to %012llX...", dg->dongle_hwid);
             current_pairing_dongle = *dg;
@@ -182,8 +204,7 @@ bool pairing_pick_dongle_and_pair(void) {
                 return false;
             uint32_t start = k_uptime_get_32();
             while(start + 2000 > k_uptime_get_32() && esb_get_tracker_state() == PAIRING_PICK_DONGLE) {
-                // TODO If we use channel hopping, we need to do something with timings here
-                // We should sync our timer to the received packets
+                esb_flush_tx(); // prevent 8-entry TX FIFO overflow aborting pairing after 160 ms
                 int ret = esb_write_payload(&tx_payload_pair);
                 if(ret < 0) {
                     LOG_ERR("Write error: %d", ret);
@@ -226,7 +247,15 @@ void pairing_request_pair(void)
 
 void pairing_clear_pair(void)
 {
+    unsigned int key = irq_lock();
     memset(paired_addr, 0, sizeof(paired_addr));
+    memset(retained->paired_addr, 0, sizeof(retained->paired_addr));
+    retained->last_dongle_channel = 0;
+    retained->tdma_window = 0;
+    irq_unlock(key);
+    if (!k_is_in_isr()) {
+        retained_update();
+    }
 	pairing_needs_saving = true;
 	LOG_INF("Pairing data reset");
 	pairing_request_pair();

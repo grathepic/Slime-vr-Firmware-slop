@@ -31,13 +31,13 @@ LOG_MODULE_REGISTER(dongle_messages, LOG_LEVEL_INF);
 static bool sent_data = false;
 
 void send_dongle_info() {
-    packet_dongle_info_t dongle_info;
+    packet_dongle_info_t dongle_info = {0};
     dongle_info.packet_id = SERVER_PACKET_DONGLE_INFO;
     // Basic info
     dongle_info.data_type = DATA_BASIC_INFO;
     dongle_info.data_length = sizeof(packet_dongle_info_basic_t);
-    packet_dongle_info_basic_t basic_info;
-    basic_info.hwid = *((uint64_t *)NRF_FICR->DEVICEADDR);
+    packet_dongle_info_basic_t basic_info = {0};
+    memcpy(&basic_info.hwid, (const void *)NRF_FICR->DEVICEADDR, 6);
     basic_info.dongle_type = 1;
     basic_info.dongle_class = 1;
     basic_info.dongle_hardware_type = HARDWARE_BUTTERFLY_DONGLE;
