@@ -131,7 +131,7 @@ static int sensor_scan(void);
 static int sensor_init(void);
 static void sensor_loop(void);
 static struct k_thread sensor_thread_id;
-static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 1536);
+static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 2048);
 
 K_THREAD_DEFINE(sensor_init_thread_id, 512, sensor_request_scan, true, NULL, NULL, SENSOR_REQUEST_SCAN_THREAD_PRIORITY, 0, 0);
 
