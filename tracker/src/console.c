@@ -189,7 +189,7 @@ static void print_connection(void)
 	esb_get_diag(&tx_err, &sent, &rx, &fail);
 	nrf_clock_lfclk_t lfsrc = NRF_CLOCK_LFCLK_RC;
 	nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, &lfsrc);
-	const char *lf_name = (lfsrc == NRF_CLOCK_LFCLK_Xtal) ? "XTAL" : (lfsrc == NRF_CLOCK_LFCLK_Synth ? "SYNTH" : "RC");
+	const char *lf_name = (lfsrc == NRF_CLOCK_LFCLK_XTAL) ? "XTAL" : (lfsrc == NRF_CLOCK_LFCLK_SYNTH ? "SYNTH" : "RC");
 	printk("TDMA window: %u, offset: %d, tx_err: %u (s=%u r=%u f=%u), LFCLK: %s\n",
 		tdma_get_our_window(), tdma_get_timer_offset(), tx_err, sent, rx, fail, lf_name);
 }
