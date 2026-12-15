@@ -104,7 +104,8 @@ static bool sensor_sensor_init;
 
 static bool sensor_sensor_scanning;
 
-static bool main_suspended;
+static volatile bool main_suspended;
+static volatile bool main_ok = false;
 
 static bool mag_available;
 static bool mag_enabled; // TODO: toggle from server
@@ -789,8 +790,6 @@ int sensor_init(void)
 	sensor_fusion_init = true;
 	return 0;
 }
-
-static bool main_ok = false;
 
 static int packet_errors = 0;
 
