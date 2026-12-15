@@ -39,7 +39,7 @@ static int sys_nvs_init(void)
 		return 1;
 	}
 	fs.sector_size = info.size; // sector_size equal to the pagesize
-	fs.sector_count = 4U; // 4 sectors
+	fs.sector_count = MIN(4U, FIXED_PARTITION_SIZE(NVS_PARTITION) / info.size);
 	int err = nvs_mount(&fs);
 	if (err == -EDEADLK)
 	{
@@ -62,7 +62,8 @@ SYS_INIT(sys_nvs_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 // retained not implemented
 void sys_write(uint16_t id, void *retained_ptr, const void *data, size_t len)
 {
-	sys_nvs_init();
+	if (sys_nvs_init() != 0)
+		return;
 	int err = nvs_write(&fs, id, data, len);
 	if (err < 0)
 	{
@@ -74,9 +75,13 @@ void sys_write(uint16_t id, void *retained_ptr, const void *data, size_t len)
 // reading from nvs
 void sys_read(uint16_t id, void *data, size_t len)
 {
-	sys_nvs_init();
+	if (sys_nvs_init() != 0)
+	{
+		memset(data, 0, len);
+		return;
+	}
 	int err = nvs_read(&fs, id, data, len);
-	if (err < 0)
+	if (err < (int)len)
 	{
 		if (err == -ENOENT) // suppress ENOENT
 		{
@@ -84,7 +89,7 @@ void sys_read(uint16_t id, void *data, size_t len)
 		}
 		else
 		{
-			LOG_ERR("Failed to read from NVS, error: %d", err);
+			LOG_ERR("Failed to read from NVS (err/len: %d/%zu)", err, len);
 			LOG_WRN("Read data set to zero");
 		}
 		memset(data, 0, len);
@@ -94,6 +99,15 @@ void sys_read(uint16_t id, void *data, size_t len)
 
 #if BUTTON_EXISTS
 static const struct gpio_dt_spec button0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
+
+static int button_init(void)
+{
+	if (gpio_is_ready_dt(&button0))
+		gpio_pin_configure_dt(&button0, GPIO_INPUT);
+	return 0;
+}
+
+SYS_INIT(button_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 #endif
 
 bool button_read()

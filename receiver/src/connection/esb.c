@@ -40,7 +40,14 @@
 LOG_MODULE_REGISTER(esb_event, LOG_LEVEL_INF);
 
 static void esb_thread(void);
-K_THREAD_DEFINE(esb_thread_id, 1024, esb_thread, NULL, NULL, NULL, ESB_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(esb_thread_id, 2048, esb_thread, NULL, NULL, NULL, ESB_THREAD_PRIORITY, 0, 0);
+
+static inline uint64_t read_u48_le(const uint8_t *p)
+{
+	uint64_t v = 0;
+	memcpy(&v, p, 6);
+	return v;
+}
 
 static struct esb_payload rx_payload;
 static struct esb_payload tx_payload_dongle_sate = ESB_EMPTY_PAYLOAD(0, 16);
@@ -59,9 +66,9 @@ static bool esb_advertize = false;
 static uint8_t esb_channel = ESB_RIMARY_ADVERTISEMENT_CHANNEL;
 static bool accepts_pairing = true;
 static uint8_t currentChannelBundle = 0;
-static enum esb_dongle_state dongle_state = CHANNEL_OCCUPANCY_CHECK;
+static volatile enum esb_dongle_state dongle_state = CHANNEL_OCCUPANCY_CHECK;
 static uint64_t channel_discovery_time = 0;
-static bool write_stored_trackers = false;
+static volatile bool write_stored_trackers = false;
 static struct ping_request_t ping_request;
 uint8_t stored_trackers = 0;
 uint64_t stored_tracker_addr[MAX_TRACKERS] = {0};
@@ -122,6 +129,11 @@ void ack_handler(uint8_t *pdu_data, uint8_t data_length, uint32_t pipe_id, struc
 	#if SWEEP_TEST
 		return;
 	#endif
+	// Runs in Priority-1 RADIO ISR inside the 129 us RX->TX turnaround window:
+	// MUST stay fast with zero LOG_* calls or sys calls!
+	if (data_length < 3) {
+		return;
+	}
 	uint8_t rssi = nrf_radio_rssi_sample_get(NRF_RADIO);
 	const uint8_t packet_id = pdu_data[1];
 	const uint8_t packet_number = pdu_data[0]; // Sequence number
@@ -129,28 +141,24 @@ void ack_handler(uint8_t *pdu_data, uint8_t data_length, uint32_t pipe_id, struc
 		switch(packet_id) {
 		case ESB_PACKET_CONTROL_PING:
 			if(data_length < 14) {
-				LOG_WRN("Short PING packet received: %d byes", data_length);
 				return;
 			}
-			uint64_t dongle_hwid = *((uint64_t *) &pdu_data[8]) & 0xFFFFFFFFFFFF;
+			uint64_t dongle_hwid = read_u48_le(&pdu_data[8]);
 #if !CONFIG_BTF_DUT
-			uint64_t *addr = (uint64_t *)NRF_FICR->DEVICEADDR;
-			if(dongle_hwid != ((*addr) & 0xFFFFFFFFFFFF)) {
-				LOG_INF("Received PING packet for %012llX", dongle_hwid);
+			uint64_t local_hwid = read_u48_le((const uint8_t *)NRF_FICR->DEVICEADDR);
+			if(dongle_hwid != local_hwid) {
 				return; // Not our ping
 			}
 #endif
 			memcpy(&ack_payload->data[8], &dongle_hwid, 6);
 			ack_payload->data[0] = packet_number;
 			ack_payload->data[1] = ESB_PACKET_CONTROL_PONG;
-			uint64_t tracker_hwid = *((uint64_t *) &pdu_data[2]) & 0xFFFFFFFFFFFF;
+			uint64_t tracker_hwid = read_u48_le(&pdu_data[2]);
 			memcpy(&ack_payload->data[2], &tracker_hwid, 6);
 			ack_payload->length = 14;
 			*has_ack_payload = true;
 #if CONFIG_BTF_DUT
 			esb_packet_stat(0, packet_number, packet_id, true);
-#else
-			LOG_INF("Ping packet received from %012llX, rssi %d", tracker_hwid, rssi);
 #endif
 			return;
 		}
@@ -160,11 +168,10 @@ void ack_handler(uint8_t *pdu_data, uint8_t data_length, uint32_t pipe_id, struc
 		switch(packet_id) {
 		case ESB_PACKET_CONTROL_PAIR_REQEST:
 			if(data_length < 15) {
-				LOG_WRN("Short pairing packet received: %d byes", data_length);
 				return;
 			}
 			ack_payload->data[1] = ESB_PACKET_CONTROL_PAIR_RESPONSE;
-			uint64_t tracker_hwid = *((uint64_t *) &pdu_data[3]) & 0xFFFFFFFFFFFF;
+			uint64_t tracker_hwid = read_u48_le(&pdu_data[3]);
 			uint8_t response;
 			if(esb_get_state() != ACTIVE || !accepts_pairing)
 				response = ESB_STATUS_NOT_ACCEPTING;
@@ -172,49 +179,50 @@ void ack_handler(uint8_t *pdu_data, uint8_t data_length, uint32_t pipe_id, struc
 				response = ESB_STATUS_WEAK_SIGNAL;
 			else
 				response = esb_add_pair(tracker_hwid);
-			if(response >= ESB_STATUS_ERROR) {
-				LOG_INF("Can't add tracker %012llX, reason: %d (rssi %d)", tracker_hwid, response, -rssi);
-			} else {
-				LOG_INF("Added tracker %012llX with tracker id %d (rssi %d)", tracker_hwid, response, -rssi);
-			}
 			ack_payload->data[2] = response;
-			uint64_t *addr = (uint64_t *)NRF_FICR->DEVICEADDR;
-			memcpy(&ack_payload->data[3], addr, 6);
+			uint64_t local_hwid = read_u48_le((const uint8_t *)NRF_FICR->DEVICEADDR);
+			memcpy(&ack_payload->data[3], &local_hwid, 6);
 			memcpy(&ack_payload->data[9], &tracker_hwid, 6);
 			ack_payload->length = 15;
 			*has_ack_payload = true;
 			return;
 		case ESB_PACKET_DONGLE_CONNECT:
 			if(data_length < 11) {
-				LOG_WRN("Short connect packet received: %d byes", data_length);
 				return;
 			}
 			ack_payload->data[1] = ESB_PACKET_DONGLE_CONNECT_REPLY;
-			tracker_hwid = *((uint64_t *) &pdu_data[3]) & 0xFFFFFFFFFFFF;
+			tracker_hwid = read_u48_le(&pdu_data[3]);
 			memcpy(&ack_payload->data[3], &tracker_hwid, 6);
-			ack_payload->data[9] = ESB_VERSION;
-			ack_payload->data[10] = PROTOCOL_VERSION;
 			uint8_t real_tracker_id = esb_get_tracker_id(tracker_hwid);
 			if(real_tracker_id == WRONG_TRACKER_ID) {
 				ack_payload->data[2] = ESB_STATUS_NOT_PAIRED;
+				ack_payload->data[9] = ESB_VERSION;
+				ack_payload->data[10] = PROTOCOL_VERSION;
+				ack_payload->length = 11;
 			} else {
 				uint8_t tracker_window = tdma_get_or_allocate_tracker_window(real_tracker_id);
 				if(tracker_window == TDMA_WRONG_WINDOW) {
 					ack_payload->data[2] = ESB_STATUS_NO_SLOTS;
+					ack_payload->data[9] = ESB_VERSION;
+					ack_payload->data[10] = PROTOCOL_VERSION;
+					ack_payload->length = 11;
 				} else {
+					uint32_t tdma_timer = tdma_get_timer();
 					ack_payload->data[2] = real_tracker_id;
+					// Extended 14-byte reply appends window & tdma_timer for instant collision-free WOM wake sync
+					ack_payload->data[9] = tracker_window;
+					memcpy(&ack_payload->data[10], &tdma_timer, sizeof(tdma_timer));
+					ack_payload->length = 14;
 				}
 			}
-			ack_payload->length = 11;
-			LOG_INF("Connect packet received from %012llX, response: %d", tracker_hwid, ack_payload->data[2]);
 			*has_ack_payload = true;
 			return;
 		}
 		// Check tracker's timing window and send its offset for TDMA
 		uint32_t tdma_timer = tdma_get_timer();
 		uint8_t tracker_window = 0;
-		if(tracker_id == WRONG_TRACKER_ID) {
-			// Not tracker packet, skip
+		if(tracker_id >= MAX_TRACKERS) {
+			// Not a valid tracker packet, skip
 			return;
 		}
 		tracker_window = tdma_get_tracker_window(tracker_id);
@@ -229,24 +237,26 @@ void ack_handler(uint8_t *pdu_data, uint8_t data_length, uint32_t pipe_id, struc
 		}
 		uint32_t current_slot = tdma_get_slot(tdma_timer);
 		uint8_t current_window = tdma_get_window(current_slot);
+		bool window_hit = !tdma_is_dongle_window(current_slot) && (current_window == tracker_window);
 		bool sending_data = false;
-		if(!tdma_is_dongle_window(current_slot) && current_window == tracker_window) {
+		if(window_hit) {
 			// Tracker sent data at the correct time, we can send data to it if we have
 			if (k_msgq_num_used_get(&tracker_queues[tracker_id]) > 0)
 			{
 				tracker_packet_t packet;
-				k_msgq_get(&tracker_queues[tracker_id], &packet, K_NO_WAIT);
-				memcpy(ack_payload->data, packet.data, packet.length);
-				ack_payload->length = packet.length;
-				*has_ack_payload = true;
-				sending_data = true;
-				LOG_INF("Sent packet 0x%02X attached to ACK for tracker %d", ack_payload->data[1], tracker_id);
+				if (k_msgq_get(&tracker_queues[tracker_id], &packet, K_NO_WAIT) == 0 &&
+				    packet.length > 0 && packet.length <= CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+					memcpy(ack_payload->data, packet.data, packet.length);
+					ack_payload->data[0] = packet_number; // preserve tracker sequence number for motion_ack!
+					ack_payload->length = packet.length;
+					*has_ack_payload = true;
+					sending_data = true;
+				}
 			}
 		}
 		if(!sending_data) {
-			// Send Window Info (5) if we don't have anything better
-			// TODO : We should send one at least once every 20-100 packets to prevent timer drift
-			ack_payload->data[1] = ESB_PACKET_CONTROL_WINDOW_INFO; // Window Info (235)
+			// Send Window Info (235)
+			ack_payload->data[1] = ESB_PACKET_CONTROL_WINDOW_INFO;
 			ack_payload->data[2] = tracker_window;
 			memcpy(&ack_payload->data[3], &tdma_timer, sizeof(tdma_timer));
 			ack_payload->data[7] = 0; // For future: next channel
@@ -254,19 +264,7 @@ void ack_handler(uint8_t *pdu_data, uint8_t data_length, uint32_t pipe_id, struc
 			*has_ack_payload = true;
 		}
 
-		esb_packet_stat(tracker_id, packet_number, packet_id, current_window == tracker_window);
-		// uint16_t packet_n = next_packet_statistics++;
-		// packets_statistics[packet_n].tracker_id = tracker_id;
-		// packets_statistics[packet_n].corect_window = tracker_window;
-		// packets_statistics[packet_n].rcv_window = current_window;
-		// packets_statistics[packet_n].timer = tdma_timer;
-		// LOG_INF("P %d T %d @ %d t (%d / %d w, %d s) (%d off) N %d", pdu_data[0], tracker_id, tdma_timer, current_window, tracker_window, current_slot, tdma_timer - tdma_get_slot_time(current_slot), packet_number);
-		if(current_slot < TDMA_DONGLE_SLOTS) {
-			LOG_WRN("Tracker %d broadcased in dongle's slot (%d)", tracker_id, current_slot);
-		} else {
-			if(tracker_window != current_window)
-				LOG_WRN("Tracker %d missed it's window (expected %d, got %d), slot %d", tracker_id, tracker_window, current_window, current_slot);
-		}
+		esb_packet_stat(tracker_id, packet_number, packet_id, window_hit);
 	}
 }
 
@@ -288,9 +286,6 @@ void esb_packet_stat(uint8_t tracker_id, uint8_t packet_number, uint8_t packet_i
 			uint8_t r_diff = packet_number - stat->last_rotation_packet;
 			stat->max_rotation_gap = MAX(stat->max_rotation_gap, r_diff - 1);
 			stat->last_rotation_packet = packet_number;
-		}
-		if(diff > 3) {
-			LOG_WRN("Tracker %d lost %d packets in a row (max gap %d, max r-gap %d)", tracker_id, diff-1, stat->max_gap, stat->max_rotation_gap);
 		}
 	} else {
 		stat->repeat_packets++;
@@ -326,13 +321,15 @@ void event_handler(struct esb_evt const *event)
 #else
 				LOG_WRN("Too short packet received");
 #endif
-				return;
+				continue;
 			}
 
 			if(rx_payload.pipe == 0 && rx_payload.data[0] == 0xCD && rx_payload.data[1] == 3) {
-				uint64_t dongle_hwid = *((uint64_t *) &rx_payload.data[2]) & 0xFFFFFFFFFFFF;
-				LOG_WRN("Outdated Dongle Status packet received during normal operation from %012llX on channel %d. Expect interference.", dongle_hwid, esb_channel);
-				return;
+				if (rx_payload.length >= 8) {
+					uint64_t dongle_hwid = read_u48_le(&rx_payload.data[2]);
+					LOG_WRN("Outdated Dongle Status packet received during normal operation from %012llX on channel %d. Expect interference.", dongle_hwid, esb_channel);
+				}
+				continue;
 			}
 
 			if(rx_payload.data[1] > ESB_PACKET_DONGLE_PACKETS) {
@@ -340,13 +337,13 @@ void event_handler(struct esb_evt const *event)
 				switch(rx_payload.data[1]) {
 				case ESB_PACKET_CONTROL_DONGLE_STATUS:
 					#if SWEEP_TEST
-						return;
+						continue;
 					#endif
 					if(rx_payload.length < 11) {
 						LOG_ERR("Too short packet received");
-						return;
+						continue;
 					}
-					uint64_t dongle_hwid = *((uint64_t *) &rx_payload.data[2]) & 0xFFFFFFFFFFFF;
+					uint64_t dongle_hwid = read_u48_le(&rx_payload.data[2]);
 					uint8_t channel = rx_payload.data[8];
 					for(int i = 0; i < sizeof(occupied_channels); ++i) {
 						if(occupied_channels[i] == 0) {
@@ -359,7 +356,6 @@ void event_handler(struct esb_evt const *event)
 					}
 					if(occupied_channels[sizeof(occupied_channels) - 1] != 0) {
 						LOG_ERR("No empty channels left on the air, terminating search.");
-						// TODO Restart search later?
 						dongle_state = NO_CHANNELS;
 						return;
 					}
@@ -375,18 +371,18 @@ void event_handler(struct esb_evt const *event)
 				case ESB_PACKET_CONTROL_PONG:
 					if(rx_payload.length < 14) {
 						LOG_WRN("Short PONG packet received: %d byes", rx_payload.length);
-						return;
+						continue;
 					}
 					if(ping_request.target != 0) {
-						uint64_t sorce_hwid = *((uint64_t *) &rx_payload.data[2]) & 0xFFFFFFFFFFFF;
-						uint64_t target_hwid = *((uint64_t *) &rx_payload.data[8]) & 0xFFFFFFFFFFFF;
-						uint64_t *addr = (uint64_t *)NRF_FICR->DEVICEADDR;
-						if(ping_request.target == target_hwid && sorce_hwid == ((*addr) & 0xFFFFFFFFFFFF)) {
+						uint64_t sorce_hwid = read_u48_le(&rx_payload.data[2]);
+						uint64_t target_hwid = read_u48_le(&rx_payload.data[8]);
+						uint64_t local_hwid = read_u48_le((const uint8_t *)NRF_FICR->DEVICEADDR);
+						if(ping_request.target == target_hwid && sorce_hwid == local_hwid) {
 							LOG_INF("PONG packet received from %012llX, RSSI %d, time %d ticks", sorce_hwid, rx_payload.rssi, (int) (k_uptime_ticks() - ping_request.time));
 							ping_request.target = 0;
 						}
 					}
-					return;
+					continue;
 				default:
 					#if !SWEEP_TEST
 						LOG_INF("Control packet %d received", rx_payload.data[1]);
@@ -405,14 +401,9 @@ void event_handler(struct esb_evt const *event)
 				// Legacy packets
 				if (rx_payload.length >= 17 && rx_payload.data[1] < 8) {
 					if(rx_payload.data[1] == 3) { // status
-						// Fill in packet lost statistics in status packet
-						rx_payload.data[5] = statistics[tracker_id].packets_received;
-						rx_payload.data[6] = statistics[tracker_id].packets_lost;
-						rx_payload.data[7] = statistics[tracker_id].windows_hit;
-						rx_payload.data[8] = statistics[tracker_id].windows_missed;
-						// Received from the tracker
-						rx_payload.data[13] = statistics[tracker_id].repeat_packets;
-						rx_payload.data[14] = statistics[tracker_id].max_gap;
+						// Snapshot & clear statistics atomically against Priority-1 RADIO ISR
+						unsigned int key = irq_lock();
+						struct con_stat snap = statistics[tracker_id];
 						statistics[tracker_id].packets_lost = 0;
 						statistics[tracker_id].packets_received = 0;
 						statistics[tracker_id].windows_hit = 0;
@@ -420,12 +411,19 @@ void event_handler(struct esb_evt const *event)
 						statistics[tracker_id].repeat_packets = 0;
 						statistics[tracker_id].max_gap = 0;
 						statistics[tracker_id].max_rotation_gap = 0;
+						irq_unlock(key);
+						rx_payload.data[5] = snap.packets_received;
+						rx_payload.data[6] = snap.packets_lost;
+						rx_payload.data[7] = snap.windows_hit;
+						rx_payload.data[8] = snap.windows_missed;
+						rx_payload.data[13] = snap.repeat_packets;
+						rx_payload.data[14] = snap.max_gap;
 					}
 					if(rx_payload.data[1] != 1 && rx_payload.data[1] != 4)
 						rx_payload.data[16] = rx_payload.rssi;
 					hid_write_packet_n(rx_payload.data + 1, 16); // write to hid endpoint
 				} else {
-					if(rx_payload.data[1] == 8)
+					if(rx_payload.data[1] == 8 && rx_payload.length >= 4)
 						rx_payload.data[3] = rx_payload.rssi;
 					hid_write_packet_n(rx_payload.data, rx_payload.length); // write to hid endpoint
 				}
@@ -435,7 +433,7 @@ void event_handler(struct esb_evt const *event)
 }
 
 void esb_tracker_message(uint8_t * data, int length) {
-	if(length < 3)
+	if(length < 3 || length > ESB_TRACKER_PACKET_MAX_LENGTH)
 		return;
 	uint8_t tracker_id = data[2];
 	if(tracker_id == 201) {
@@ -596,7 +594,7 @@ int esb_initialize(bool tx, bool advertize)
 			return err;
 		}
 	}
-	LOG_INF("Initialized ESB, %sX mode ch %d, address %08X", tx ? "T" : "R", ch, *((uint32_t *) &base_addr_1[0]));
+	LOG_DBG("Initialized ESB, %sX mode ch %d, address %08X", tx ? "T" : "R", ch, *((uint32_t *) &base_addr_1[0]));
 	esb_initialized = true;
 	return 0;
 }
@@ -635,27 +633,27 @@ uint8_t esb_add_pair(uint64_t addr)
 {
 	if(addr == 0)
 		return ESB_STATUS_ERROR;
+	unsigned int key = irq_lock();
 	int id = stored_trackers;
 	for (int i = 0; i < stored_trackers; i++) // Check if the device is already stored
 	{
 		if (stored_tracker_addr[i] == addr)
 		{
 			id = i;
+			break;
 		}
 	}
 	if (id == stored_trackers)
 	{
-		if (id >= (int)(sizeof(stored_tracker_addr) / sizeof(stored_tracker_addr[0])))
+		if (id >= (int)(sizeof(stored_tracker_addr) / sizeof(stored_tracker_addr[0]))) {
+			irq_unlock(key);
 			return ESB_STATUS_NO_SLOTS;
-		LOG_INF("Added device on id %d with address %012llX", id, addr);
+		}
 		stored_tracker_addr[id] = addr;
 		stored_trackers++;
 		write_stored_trackers = true;
 	}
-	else
-	{
-		LOG_INF("Device %012llX is already stored with id %d", addr, id);
-	}
+	irq_unlock(key);
 	return id;
 }
 
@@ -670,9 +668,12 @@ uint8_t esb_get_tracker_id(uint64_t addr) {
 
 void esb_clear(void)
 {
+	unsigned int key = irq_lock();
 	stored_trackers = 0;
 	memset(stored_tracker_addr, 0, sizeof(stored_tracker_addr));
 	tdma_init();
+	write_stored_trackers = false;
+	irq_unlock(key);
 	sys_write(STORED_TRACKERS, NULL, &stored_trackers, sizeof(stored_trackers));
 	LOG_INF("NVS Reset");
 }
@@ -686,15 +687,16 @@ bool is_dongle_window() {
 void prepare_dongle_sate_packet() {
 	tx_payload_dongle_sate.noack = true;
 	tx_payload_dongle_sate.pipe = 0;
+	tx_payload_dongle_sate.length = 16;
 	tx_payload_dongle_sate.data[0] = 0; // Sequence is always 0
 	tx_payload_dongle_sate.data[1] = ESB_PACKET_CONTROL_DONGLE_STATUS;
-	uint64_t *addr = (uint64_t *)NRF_FICR->DEVICEADDR; // Use device address as unique identifier (although it is not actually guaranteed, see datasheet)
-	memcpy(&tx_payload_dongle_sate.data[2], addr, 6);
+	uint64_t local_hwid = read_u48_le((const uint8_t *)NRF_FICR->DEVICEADDR);
+	memcpy(&tx_payload_dongle_sate.data[2], &local_hwid, 6);
 	tx_payload_dongle_sate.data[8] = ESB_ALLOWED_CHANNEL_BUNDLES[currentChannelBundle];
 
-	uint8_t accepts_new_trackers = (stored_trackers < MAX_TRACKERS ? 1 : 0) << 0; // Accepts new trackers? - 0/1 bit, 1 if the dongle has empty slots to accept new tracker pairings
-	uint8_t force_pairing_flag = (0) << 1; // Force pair - 0/1 bit, tells unconnected trackers to pair to this dongle even if they have pairing information saved
-	tx_payload_dongle_sate.data[9] = accepts_new_trackers | force_pairing_flag; // Dongle sate flags
+	uint8_t accepts_new_trackers = ((accepts_pairing && esb_get_state() == ACTIVE && stored_trackers < MAX_TRACKERS) ? 1 : 0) << 0;
+	uint8_t force_pairing_flag = (0) << 1;
+	tx_payload_dongle_sate.data[9] = accepts_new_trackers | force_pairing_flag; // Dongle state flags
 
 	uint32_t tdma_timer = tdma_get_timer();
 	memcpy(&tx_payload_dongle_sate.data[10], &tdma_timer, sizeof(tdma_timer));
@@ -704,10 +706,11 @@ void prepare_dongle_sate_packet() {
 
 void prepare_ping_packet() {
 	tx_payload_dongle_sate.noack = false;
+	tx_payload_dongle_sate.length = 14;
 	tx_payload_dongle_sate.data[0] = 0; // Sequence is always 0
 	tx_payload_dongle_sate.data[1] = ESB_PACKET_CONTROL_PING;
-	uint64_t *addr = (uint64_t *)NRF_FICR->DEVICEADDR;
-	memcpy(&tx_payload_dongle_sate.data[2], addr, 6);
+	uint64_t local_hwid = read_u48_le((const uint8_t *)NRF_FICR->DEVICEADDR);
+	memcpy(&tx_payload_dongle_sate.data[2], &local_hwid, 6);
 	memcpy(&tx_payload_dongle_sate.data[8], &ping_request.target, 6);
 	tx_payload_dongle_sate.pipe = 0; // Send ping on broadcast address
 }
@@ -726,6 +729,7 @@ void use_channel(uint8_t bundle_id) {
 }
 
 void pick_channels() {
+	memset(occupied_channels, 0, sizeof(occupied_channels));
 	esb_initialize(false, true);
 	channel_discovery_time = k_uptime_get() + ESB_CHANNEL_DISCOVERY_TIME;
 	while(esb_get_state() == CHANNEL_OCCUPANCY_CHECK && channel_discovery_time > k_uptime_get()) {
@@ -739,10 +743,12 @@ void pick_channels() {
 void scan_channels() {
 	if(esb_get_state() == CHANNEL_ENERGY_SCAN) {
 		esb_deinitialize();
+		// Enable SKY66112 FEM LNA during energy detection so 2.4 GHz Wi-Fi interference is actually visible!
+		ed_fem_lna_enable(true);
 		ed_configure_radio();
-		LOG_INF("Scanning channels for occupancy..");
+		LOG_INF("Scanning channels for occupancy (LNA active)..");
 		uint8_t found_channel = 255;
-		uint8_t channel_energy = 255;
+		uint32_t channel_energy = UINT32_MAX;
 		for(int i = 0; i < sizeof(ESB_ALLOWED_CHANNEL_BUNDLES); ++i) {
 			int channel = ESB_ALLOWED_CHANNEL_BUNDLES[i];
 			bool occupied = false;
@@ -756,35 +762,35 @@ void scan_channels() {
 				}
 			}
 			if(!occupied) {
+				// Fixed unbiased dwell (~25 ms/ch: 25 x 1 ms ED bursts) across all candidate channels
 				uint32_t energy = 0;
-				for(int it = 0; it < 500; ++it) {
-				 	energy += ed_scan_channel_repeat(channel);
-					if(energy > 0 && it >= 10)
-						break;
-					k_usleep(1);
+				for(int it = 0; it < 25; ++it) {
+					energy += ed_scan_channel_fast(channel, 7);
 				}
-				LOG_INF("Channel %d, energy %d", channel, energy);
-				if(energy == 0) {
-					found_channel = i;
-					break;
-				} else if(energy < channel_energy) {
+				LOG_INF("Channel %d, energy %u", channel, energy);
+				if(energy < channel_energy) {
 					channel_energy = energy;
 					found_channel = i;
+					if(energy == 0) {
+						break;
+					}
 				}
 			}
-			k_msleep(1);
 			if(esb_get_state() != CHANNEL_ENERGY_SCAN) {
 				LOG_INF("Dongle state changed, breaking channel search...");
 				break;
 			}
 		}
+		ed_fem_lna_enable(false);
 		if(found_channel != 255) {
-			LOG_INF("Found an empty channel %d (id %d)", ESB_ALLOWED_CHANNEL_BUNDLES[found_channel], found_channel);
+			LOG_INF("Selected cleanest channel %d (id %d, energy %u)", ESB_ALLOWED_CHANNEL_BUNDLES[found_channel], found_channel, channel_energy);
 			use_channel(found_channel);
 			if(esb_get_state() == CHANNEL_ENERGY_SCAN)
 				esb_set_state(ACTIVE);
 		} else {
 			LOG_WRN("No empty channel found");
+			if(esb_get_state() == CHANNEL_ENERGY_SCAN)
+				esb_set_state(NO_CHANNELS);
 		}
 	}
 }
@@ -830,22 +836,31 @@ void esb_run_active() {
 	k_msleep(1000);
 	continue;
 #endif
-	if(is_dongle_window()) {
-		if(!was_dongle_window) {
+	uint32_t timer = tdma_get_timer();
+	uint32_t slot = tdma_get_slot(timer);
+	if (tdma_is_dongle_window(slot)) {
+		if (!was_dongle_window) {
+			// Guard band (16 ticks = ~488 us into slot 0) so Window 9's slot-1023 ACK & RX FIFO drain cleanly
+			if (timer < 16) {
+				k_sleep(K_CYC(16 - timer));
+			}
 			was_dongle_window = true;
 
 			esb_initialize(true, true);
 
-			// TODO : Send on secondary channel
-			for(int i = 0; i < 3; ++i) {
+			for (int i = 0; i < 3; ++i) {
 				prepare_dongle_sate_packet();
 				esb_write_payload(&tx_payload_dongle_sate);
 				esb_start_tx();
-				while(!esb_is_idle())
+				while (!esb_is_idle())
 					k_sleep(K_TICKS(1));
-				k_sleep(K_TICKS(1 + (status_timing_shift++ % 3)));
+				if (i < 2) {
+					k_sleep(K_TICKS(1 + (status_timing_shift++ % 3)));
+				}
 			}
-			if(!is_dongle_window()) {
+			// Switch back to RX on data channel IMMEDIATELY (~t=1.8 ms, >2 ms before Window 0 at t=3.91 ms!)
+			esb_initialize(false, false);
+			if (!is_dongle_window()) {
 				LOG_WRN("Took too long in dongle window!");
 			}
 		}
@@ -917,6 +932,19 @@ static void esb_thread(void) {
 			case ACTIVE:
 			case PONG:
 				esb_run_active();
+				// Sleep cleanly toward next beacon (t=16 ticks) in <=20 ms steps so state changes & NVS saves stay responsive
+				{
+					uint32_t now_t = tdma_get_timer();
+					uint32_t ticks_to_beacon = (16u - now_t) & TDMA_TIMER_MASK;
+					if (ticks_to_beacon > 655u) {
+						k_msleep(20);
+					} else if (ticks_to_beacon > 1u) {
+						k_sleep(K_CYC(ticks_to_beacon));
+					} else {
+						k_sleep(K_TICKS(1));
+					}
+				}
+				continue;
 			break;
 			case SEND_PING:
 				esb_send_ping();

@@ -3,10 +3,13 @@
 #include "system/battery_tracker.h"
 #include "sensor/sensor.h"
 #include "sensor/calibration.h"
+#include "sensor/fusion/vqf/vqf.h"
 #include "connection/esb.h"
+#include "connection/tdma.h"
 #include "build_defines.h"
 #include "parse_args.h"
 #include "connection/pairing.h"
+#include <hal/nrf_clock.h>
 
 #if CONFIG_USB_DEVICE_STACK
 #define USB DT_NODELABEL(usbd)
@@ -31,9 +34,9 @@ LOG_MODULE_REGISTER(console, LOG_LEVEL_INF);
 static void console_thread(void);
 #if USB_EXISTS
 static struct k_thread console_thread_id;
-static K_THREAD_STACK_DEFINE(console_thread_stack, 1024); // TODO: larger stack size to handle print info
+static K_THREAD_STACK_DEFINE(console_thread_stack, 1536);
 #else
-K_THREAD_DEFINE(console_thread_id, 1024, console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(console_thread_id, 1536, console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, K_FP_REGS, 0);
 #endif
 
 #define DFU_EXISTS CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER
@@ -101,7 +104,7 @@ static uint8_t meow_colors[] = {
 void console_thread_create(void)
 {
 #if USB_EXISTS
-	k_thread_create(&console_thread_id, console_thread_stack, K_THREAD_STACK_SIZEOF(console_thread_stack), (k_thread_entry_t)console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, 0, K_NO_WAIT);
+	k_thread_create(&console_thread_id, console_thread_stack, K_THREAD_STACK_SIZEOF(console_thread_stack), (k_thread_entry_t)console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, K_FP_REGS, K_NO_WAIT);
 #endif
 }
 
@@ -159,20 +162,41 @@ static void print_sensor(void)
 #endif
 
 	printk("\nFusion: %s\n", sensor_get_sensor_fusion_name());
+	struct vqf_tcal_info tinfo;
+	vqf_get_tcal_info(&tinfo);
+	printk("Gyro TCal: %s, T_ema=%.2fC, T_ref=%.2fC (%.2f..%.2fC, w=%.1f)\n",
+		tinfo.slope_valid ? "ACTIVE" : "learning",
+		(double)tinfo.temp_ema, (double)tinfo.t_ref,
+		(double)tinfo.t_min, (double)tinfo.t_max, (double)tinfo.sum_w);
+	printk("Gyro TCal slope (dps/C): %.4f %.4f %.4f, offset (dps): %.4f %.4f %.4f\n",
+		(double)tinfo.slope[0], (double)tinfo.slope[1], (double)tinfo.slope[2],
+		(double)tinfo.offset[0], (double)tinfo.offset[1], (double)tinfo.offset[2]);
 }
 
 static void print_connection(void)
 {
 	bool paired = retained->paired_addr[0];
+	uint64_t dev_addr = 0, rx_addr = 0;
+	memcpy(&dev_addr, (const void *)NRF_FICR->DEVICEADDR, 6);
+	memcpy(&rx_addr, &retained->paired_addr[2], 6);
 	printk(paired ? "Tracker ID: %u\n" : "Tracker ID: None\n", retained->paired_addr[1]);
-	printk("Device address: %012llX\n", *(uint64_t *)NRF_FICR->DEVICEADDR & 0xFFFFFFFFFFFF);
-	printk(paired ? "Receiver address: %012llX\n" : "Receiver address: None\n", (*(uint64_t *)&retained->paired_addr[0] >> 16) & 0xFFFFFFFFFFFF);
+	printk("Device address: %012llX\n", dev_addr);
+	printk(paired ? "Receiver address: %012llX\n" : "Receiver address: None\n", rx_addr);
 	printk("Channel frequency: %d\n", esb_get_frequency());
 	printk("Device status: %d, ESB state: %d\n", get_status(SYS_STATUS_ALL), esb_get_tracker_state());
+	uint32_t tx_err = 0;
+	uint8_t sent = 0, rx = 0, fail = 0;
+	esb_get_diag(&tx_err, &sent, &rx, &fail);
+	nrf_clock_lfclk_t lfsrc = NRF_CLOCK_LFCLK_RC;
+	nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, &lfsrc);
+	const char *lf_name = (lfsrc == NRF_CLOCK_LFCLK_Xtal) ? "XTAL" : (lfsrc == NRF_CLOCK_LFCLK_Synth ? "SYNTH" : "RC");
+	printk("TDMA window: %u, offset: %d, tx_err: %u (s=%u r=%u f=%u), LFCLK: %s\n",
+		tdma_get_our_window(), tdma_get_timer_offset(), tx_err, sent, rx, fail, lf_name);
 }
 
 static void print_battery(void)
 {
+	int live_mV = sys_get_battery_mV();
 	int battery_mV = sys_get_valid_battery_mV();
 	int16_t calibrated_pptt = sys_get_calibrated_battery_pptt(sys_get_valid_battery_pptt());
 	uint64_t unplugged_time = sys_get_last_unplugged_time();
@@ -185,9 +209,9 @@ static void print_battery(void)
 		unplugged_time %= 3600000000;
 		uint8_t minutes = unplugged_time / 60000000;
 		if (hours > 0 || minutes > 0)
-			printk("Battery: %.0f%% (Read %uh %umin ago)\n", (double)calibrated_pptt / 100.0, hours, minutes);
+			printk("Battery: %.0f%% (%d mV live, %d mV valid, Read %uh %umin ago)\n", (double)calibrated_pptt / 100.0, live_mV, battery_mV, hours, minutes);
 		else
-			printk("Battery: %.0f%%\n", (double)calibrated_pptt / 100.0);
+			printk("Battery: %.0f%% (%d mV)\n", (double)calibrated_pptt / 100.0, live_mV);
 	}
 	else if (unplugged_time == 0)
 	{
@@ -323,7 +347,7 @@ static void print_meow(void)
 	ticks %= ARRAY_SIZE(meow_punctuations) * ARRAY_SIZE(meow_suffixes) * ARRAY_SIZE(meow_colors);
 	uint8_t punctuation = ticks / (ARRAY_SIZE(meow_suffixes) * ARRAY_SIZE(meow_colors));
 	ticks %= ARRAY_SIZE(meow_suffixes) * ARRAY_SIZE(meow_colors);
-	uint8_t suffix = ticks / ARRAY_SIZE(meow_suffixes);
+	uint8_t suffix = ticks / ARRAY_SIZE(meow_colors);
 	uint8_t color = ticks % ARRAY_SIZE(meow_colors);
 
 	printk("\033[38;5;%d;1m%s%s\033[0;38;2;255;255;255m%s\033[0m\n", meow_colors[color], meows[meow], meow_punctuations[punctuation], meow_suffixes[suffix]);
@@ -560,6 +584,7 @@ static void console_thread(void)
 	const char command_reset_data[] = "reset_data";
 	const char command_reset_arg_zro[] = "zro";
 	const char command_reset_arg_acc[] = "acc";
+	const char command_reset_arg_tcal[] = "tcal";
 #if SENSOR_MAG_EXISTS
 	const char command_reset_arg_mag[] = "mag";
 #endif
@@ -613,7 +638,7 @@ static void console_thread(void)
 		}
 		else if (strcmp(argv[0], command_shutdown) == 0)
 		{
-			sys_request_system_silent_off(true);
+			sys_request_system_silent_off(false);
 		}
 		else if (strcmp(argv[0], command_battery) == 0)
 		{
@@ -710,6 +735,11 @@ static void console_thread(void)
 				sensor_calibration_clear(NULL, NULL, true);
 			else if (strcmp(argv[1], command_reset_arg_acc) == 0)
 				sensor_calibration_clear_6_side(NULL, true);
+			else if (strcmp(argv[1], command_reset_arg_tcal) == 0)
+			{
+				vqf_reset_tcal();
+				printk("Reset gyro thermal calibration\n");
+			}
 #if SENSOR_MAG_EXISTS
 			else if (strcmp(argv[1], command_reset_arg_mag) == 0)
 				sensor_calibration_clear_mag(NULL, true);
@@ -721,7 +751,7 @@ static void console_thread(void)
 			else
 				printk("Invalid argument\n");
 		}
-		else if (strcmp(line, command_list_config) == 0)
+		else if (strcmp(argv[0], command_list_config) == 0)
 		{
 			uint16_t k = 0;
 			for (int i = 0; i < CONFIG_SETTINGS_COUNT; i++)
@@ -743,14 +773,20 @@ static void console_thread(void)
 			else if (strcmp(argv[1], command_wr_arg_base64) == 0)
 			{
 				uint8_t *tmp = k_malloc(128);
-				uint16_t len = 0;
-				int err = base64_decode(tmp, 128, (size_t *)&len, argv[2], 172);
-				if (err)
+				if (!tmp)
 				{
-					printk("Unable to decode input");
+					printk("Out of memory\n");
 					continue;
 				}
-				//printk("decode: %d, len %d\n", err, len);
+				size_t len = 0;
+				int err = base64_decode(tmp, 128, &len, (const uint8_t *)argv[2], strlen(argv[2]));
+				if (err)
+				{
+					printk("Unable to decode input\n");
+					k_free(tmp);
+					continue;
+				}
+				//printk("decode: %d, len %zu\n", err, len);
 				memcpy(retained->settings, tmp, sizeof(retained->settings));
 				config_settings_init(); // reset any non-overridden values
 				sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
@@ -763,7 +799,7 @@ static void console_thread(void)
 				parse_config_settings_write(argv[1], val);
 			}
 		}
-		else if (strcmp(line, command_read_config) == 0)
+		else if (strcmp(argv[0], command_read_config) == 0)
 		{
 			if (argc != 2)
 			{
@@ -776,10 +812,17 @@ static void console_thread(void)
 			else if (strcmp(argv[1], command_wr_arg_base64) == 0)
 			{
 				uint8_t *tmp = k_malloc(173);
-				uint16_t len = 0;
-				base64_encode(tmp, 173, (size_t *)&len, retained->settings, 128);
-				//printk("encode: %d, len %d\n", err, len);
-				printk("%s\n", tmp);
+				if (!tmp)
+				{
+					printk("Out of memory\n");
+					continue;
+				}
+				size_t len = 0;
+				int err = base64_encode(tmp, 173, &len, (const uint8_t *)retained->settings, 128);
+				if (!err)
+					printk("%s\n", tmp);
+				else
+					printk("Unable to encode config\n");
 				k_free(tmp);
 			}
 			else
@@ -787,7 +830,7 @@ static void console_thread(void)
 				parse_config_settings_read(argv[1]);
 			}
 		}
-		else if (strcmp(line, command_reset_config) == 0)
+		else if (strcmp(argv[0], command_reset_config) == 0)
 		{
 			if (argc != 2)
 			{
@@ -803,7 +846,7 @@ static void console_thread(void)
 					printk("Reset config: %s\n", argv[1]);
 			}
 		}
-		else if (strcmp(line, command_nvs) == 0)
+		else if (strcmp(argv[0], command_nvs) == 0)
 		{
 			sys_nvs_stats();
 		}

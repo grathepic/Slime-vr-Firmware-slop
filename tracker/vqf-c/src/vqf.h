@@ -839,6 +839,18 @@ void setRestDetectionThresholds(vqf_params_t *const params, vqf_real_t thGyr, vq
  */
 void resetState(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs);
 
+/**
+ * @brief Clears previous gyroscope sample used by 2nd-order Bortz coning integration.
+ * Call after FIFO drop/overflow or ODR transitions so coning never bridges a sample gap.
+ */
+void resetPrevGyr(vqf_state_t *const state);
+
+/**
+ * @brief Bumplessly shifts the gyroscope feed-forward offset by delta_rad (rad/s) across
+ * bias, rest gyro LPF output, and rest gyro LPF internal state so rest detection and KF remain continuous.
+ */
+void shiftGyrOffset(const vqf_params_t *const params, vqf_state_t *const state, const vqf_coeffs_t *const coeffs, const vqf_real_t delta_rad[3]);
+
 #ifdef __cplusplus
 }
 #endif

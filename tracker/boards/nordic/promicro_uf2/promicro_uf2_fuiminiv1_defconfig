@@ -30,8 +30,8 @@ CONFIG_SENSOR_GYRO_ODR=400
 CONFIG_SENSOR_ACCEL_FS=8
 CONFIG_SENSOR_GYRO_FS=2000
 
-# Keep 6 ms low-latency sensor polling through brief VRChat pauses before dropping to 33 ms LP
-CONFIG_SENSOR_LP_TIMEOUT=3000
+# Keep 6 ms low-latency polling through brief VRChat pauses (effective ~3.5 s total with VQF restMinT=2 s)
+CONFIG_SENSOR_LP_TIMEOUT=1500
 
 # Generate for Adafruit UF2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y

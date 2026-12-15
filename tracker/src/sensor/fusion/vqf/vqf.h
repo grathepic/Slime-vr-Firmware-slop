@@ -25,10 +25,25 @@
 
 #include "sensor/sensor.h"
 
+struct vqf_tcal_info {
+	bool slope_valid;
+	bool temp_valid;
+	float t_ref;
+	float t_min;
+	float t_max;
+	float sum_w;
+	float temp_ema;
+	float slope[3];
+	float offset[3];
+};
+
 void vqf_update_sensor_ids(int imu);
 void vqf_update_temp(float temp_c);
 void vqf_reanchor_tcal(void);
 void vqf_reset_tcal(void);
+void vqf_flush_tcal(void);
+void vqf_get_tcal_info(struct vqf_tcal_info *out);
+void vqf_reset_prev_gyr(void);
 
 void vqf_init(float g_time, float a_time, float m_time);
 void vqf_load(const void *data);

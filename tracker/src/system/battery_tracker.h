@@ -15,6 +15,7 @@ uint64_t sys_get_battery_runtime_estimate(void);
 uint64_t sys_get_battery_runtime_min_estimate(void);
 uint64_t sys_get_battery_runtime_max_estimate(void);
 uint64_t sys_get_battery_remaining_time_estimate(void);
+uint64_t sys_get_cached_battery_remaining_time(void);
 uint32_t sys_get_battery_cycles(void);
 
 uint8_t sys_get_battery_calibration_coverage(void);

@@ -39,7 +39,7 @@
 LOG_MODULE_REGISTER(console, LOG_LEVEL_INF);
 
 static void console_thread(void);
-K_THREAD_DEFINE(console_thread_id, 1024, console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(console_thread_id, 2048, console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, 0, 0);
 
 #define DFU_EXISTS CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER
 #define ADAFRUIT_BOOTLOADER CONFIG_BUILD_OUTPUT_UF2
@@ -230,11 +230,11 @@ static void console_thread(void)
 		{
 			print_info();
 		}
-		else if (strcmp(line, command_uptime) == 0)
+		else if (strcmp(argv[0], command_uptime) == 0)
 		{
 			print_uptime();
 		}
-		else if (strcmp(line, command_add) == 0)
+		else if (strcmp(argv[0], command_add) == 0)
 		{
 			if (argc != 2)
 			{
@@ -271,21 +271,21 @@ static void console_thread(void)
 			esb_set_state(SUSPENDED);
 			printk("Suspending radio communications. Reboot to restore.");
 		}
-		else if (strcmp(line, command_list) == 0)
+		else if (strcmp(argv[0], command_list) == 0)
 		{
 			print_list();
 		}
-		else if (strcmp(line, command_reboot) == 0)
+		else if (strcmp(argv[0], command_reboot) == 0)
 		{
 			skip_dfu();
 			sys_reboot(SYS_REBOOT_COLD);
 		}
-		else if (strcmp(line, command_clear) == 0)
+		else if (strcmp(argv[0], command_clear) == 0)
 		{
 			esb_clear();
 		}
 #if DFU_EXISTS
-		else if (strcmp(line, command_dfu) == 0)
+		else if (strcmp(argv[0], command_dfu) == 0)
 		{
 #if ADAFRUIT_BOOTLOADER
 			NRF_POWER->GPREGRET = 0x57;
@@ -296,7 +296,7 @@ static void console_thread(void)
 #endif
 		}
 #endif
-		else if (strcmp(line, command_meow) == 0)
+		else if (strcmp(argv[0], command_meow) == 0)
 		{
 			print_meow();
 		}

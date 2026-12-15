@@ -38,11 +38,11 @@ int lsm_init(float clock_rate, float accel_time, float gyro_time, float *accel_a
 	// setup interface for SPI
 	sensor_interface_spi_configure(SENSOR_INTERFACE_DEV_IMU, MHZ(10), 0);
 	// Enable hardware digital LPFs to reject strap vibration & foot-stomp aliasing:
-	// - Gyro LPF1: LPF1_G_BW = 0x2 (LIGHT, ~94.5 Hz cutoff @ 480 Hz ODR), enabled via CTRL7.LPF1_G_EN
-	// - Accel LPF2: HP_LPF2_XL_BW = 0x1 (ODR/10 = 24 Hz @ 240 Hz ODR), enabled via CTRL9.LPF2_XL_EN
-	int err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL6, (0x02 << 4) | gyro_fs);
+	// - Gyro LPF1: LPF1_G_BW = 0x3 (~100 Hz cutoff @ 480 Hz ODR), enabled via CTRL7.LPF1_G_EN
+	// - Accel LPF2: HP_LPF2_XL_BW = 0x0 (ODR/4 = 60 Hz @ 240 Hz ODR, low lag & fast LP recovery), enabled via CTRL9.LPF2_XL_EN
+	int err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL6, (0x03 << 4) | gyro_fs);
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL7, 0x01); // LPF1_G_EN = 1
-	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL8, (0x01 << 5) | accel_fs);
+	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL8, (0x00 << 5) | accel_fs);
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL9, 0x08); // LPF2_XL_EN = 1
 	if (err)
 		LOG_ERR("Communication error");
@@ -51,10 +51,13 @@ int lsm_init(float clock_rate, float accel_time, float gyro_time, float *accel_a
 	last_accel_odr = 0xff; // reset last odr
 	last_gyro_odr = 0xff; // reset last odr
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_IF_CFG, 0x18); // INT H_LACTIVE active low, PP_OD open-drain
-	int8_t internal_freq_fine;
-	err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_INTERNAL_FREQ_FINE, &internal_freq_fine); // affects ODR
-	freq_scale = 1.0f + 0.0013f * (float)internal_freq_fine;
+	int8_t internal_freq_fine = 0;
+	int freq_err = ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_INTERNAL_FREQ_FINE, (uint8_t *)&internal_freq_fine); // affects ODR
+	err |= freq_err;
+	freq_scale = (freq_err == 0) ? (1.0f + 0.0013f * (float)internal_freq_fine) : 1.0f;
 	err |= lsm_update_odr(accel_time, gyro_time, accel_actual_time, gyro_actual_time);
+	// Wait for gyro turn-on settling (AN5922: 70 ms) before enabling FIFO so wake-from-WOM never fuses startup transients
+	k_msleep(70);
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FIFO_CTRL4, 0x06); // enable Continuous mode
 	if (err)
 		LOG_ERR("Communication error");
@@ -201,8 +204,13 @@ uint16_t lsm_data_read(uint8_t *data, uint16_t len)
 {
 	uint8_t rawCount[2] = {0};
 	int err = ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FIFO_STATUS1, &rawCount[0], 2);
+	if (err)
+	{
+		LOG_ERR("Communication error");
+		return 0;
+	}
 
-	uint16_t count = (uint16_t)((rawCount[1] & 3) << 8 | rawCount[0]);
+	uint16_t count = (uint16_t)(((rawCount[1] & 1) << 8) | rawCount[0]);
 	if (count == 0)
 		return 0;
 
@@ -213,9 +221,12 @@ uint16_t lsm_data_read(uint8_t *data, uint16_t len)
 		count = limit;
 	}
 
-	err |= ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FIFO_DATA_OUT_TAG, data, count * PACKET_SIZE, PACKET_SIZE);
+	err = ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FIFO_DATA_OUT_TAG, data, count * PACKET_SIZE, PACKET_SIZE);
 	if (err)
+	{
 		LOG_ERR("Communication error");
+		return 0;
+	}
 
 	return count;
 }
@@ -375,7 +386,7 @@ int lsm_ext_write(const uint8_t addr, const uint8_t *buf, uint32_t num_bytes)
 	// Wait for transaction
 	uint8_t status = 0;
 	int64_t timeout = k_uptime_get() + 10;
-	while ((status & 0x80) && k_uptime_get() < timeout) // WR_ONCE_DONE
+	while (!(status & 0x80) && k_uptime_get() < timeout) // WR_ONCE_DONE
 		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_STATUS_MASTER, &status);
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_MASTER_CONFIG, 0x00); // disable I2C master
 	k_usleep(300);
@@ -409,11 +420,11 @@ int lsm_ext_write_read(const uint8_t addr, const uint8_t *write_buf, size_t num_
 	err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_OUTX_H_A, &tmp); // clear XLDA
 	uint8_t status = 0;
 	int64_t timeout = k_uptime_get() + 10;
-	while ((status & 0x01) && k_uptime_get() < timeout) // XLDA
+	while (!(status & 0x01) && k_uptime_get() < timeout) // XLDA
 		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_STATUS_REG, &status);
 	status = 0;
 	timeout = k_uptime_get() + 10;
-	while ((status & 0x01) && k_uptime_get() < timeout) // SENS_HUB_ENDOP
+	while (!(status & 0x01) && k_uptime_get() < timeout) // SENS_HUB_ENDOP
 		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_STATUS_MASTER_MAINPAGE, &status);
 	// Read data
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FUNC_CFG_ACCESS, 0x40); // switch to sensor hub registers

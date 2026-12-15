@@ -26,7 +26,7 @@ LED priorities (0 is highest)
 #define SYS_LED_PRIORITY_CHARGER 6
 #define SYS_LED_PRIORITY_WARN 7
 #define SYS_LED_PRIORITY_SYSTEM 8
-#define SYS_LED_PATTERN_DEPTH 8
+#define SYS_LED_PATTERN_DEPTH 9
 
 // RGB
 // Red, Green, Blue

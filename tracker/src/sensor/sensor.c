@@ -132,8 +132,9 @@ static void sensor_loop(void);
 static struct k_thread sensor_thread_id;
 static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 1536);
 
-K_THREAD_DEFINE(sensor_init_thread_id, 256, sensor_request_scan, true, NULL, NULL, SENSOR_REQUEST_SCAN_THREAD_PRIORITY, 0, 0);
-//crashing on nrf54l at 256
+K_THREAD_DEFINE(sensor_init_thread_id, 512, sensor_request_scan, true, NULL, NULL, SENSOR_REQUEST_SCAN_THREAD_PRIORITY, 0, 0);
+
+static atomic_t fusion_invalidate_pending = ATOMIC_INIT(0);
 
 /* init thread handles starting scanner on the main thread, and then switches to the loop, before returning
    afterwards, other calls to start scanner will stop the loop on their thread and start the scanner on its own; it will also wait for the scanner to finish
@@ -519,15 +520,20 @@ uint8_t sensor_setup_WOM(void)
 
 void sensor_fusion_invalidate(void)
 {
-	main_imu_restart(); // reinitialize fusion
-	if (sensor_fusion_init)
+	if (main_ok)
+	{
+		// Defer fusion restart to sensor_loop to avoid tearing VQF state across threads
+		atomic_set(&fusion_invalidate_pending, 1);
+		main_imu_wakeup();
+	}
+	else if (sensor_fusion_init)
 	{ // clear fusion gyro offset
 		float g_off[3] = {0};
 		sensor_fusion->set_gyro_bias(g_off);
 		sensor_retained_write();
 	}
 	else
-	{ // TODO: always clearing the fusion?
+	{
 		retained->fusion_id = 0; // Invalidate retained fusion data
 		retained_update();
 	}
@@ -549,24 +555,16 @@ static void set_update_time_ms(int time_ms)
 	sensor_update_time_ms = time_ms; // TODO: terrible naming
 }
 
-volatile bool main_wfi = false;
+#if IMU_INT_EXISTS
+static K_SEM_DEFINE(sensor_int_sem, 0, 1);
 
 static void sensor_interrupt_handler(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
 {
-	// wake up sensor thread
-	if (main_wfi)
-	{
-		// Use to time latency
-		sensor_data_time = k_uptime_ticks();
-		main_wfi = false;
-		k_wakeup(&sensor_thread_id);
-	}
-	else
-	{
-		// need to signal to catch up thread
-		main_wfi = true;
-	}
+	// Timestamp packet arrival and atomically wake sensor_loop (no lost-wakeup race)
+	sensor_data_time = k_uptime_ticks();
+	k_sem_give(&sensor_int_sem);
 }
+#endif
 
 static struct gpio_callback sensor_cb_data;
 
@@ -589,13 +587,20 @@ enum sensor_sensor_timeout {
 
 static enum sensor_sensor_timeout sensor_timeout = SENSOR_SENSOR_TIMEOUT_IMU;
 
+static float rest_q[4] = {1, 0, 0, 0};
+
 // Check the IMU gyroscope // TODO: gyro sanity not used
  // TODO: timeouts and power management should be outside sensor! (e.g. sleeping/shutdown even if the imu completely errored out)
  // all this really means is that this should be called in sensor loop while the sensor is in an error state
 static void sensor_update_sensor_state(void)
 {
 	bool calibrating = get_status(SYS_STATUS_CALIBRATION_RUNNING);
-	bool resting = sensor_fusion->get_gyro_sanity() == 0 ? q_epsilon(q, last_q, 0.005) : q_epsilon(q, last_q, 0.05); // TODO: Probably okay to use the constantly updating last_q?
+	// Anchor rest reference separately from continuously-updating last_q so smooth VR motion
+	// below ~50-70 deg/s never falsely triggers 33 ms Low-Power mode or WOM sleep!
+	bool q_still = sensor_fusion->get_gyro_sanity() == 0 ? q_epsilon(q, rest_q, 0.005) : q_epsilon(q, rest_q, 0.05);
+	bool resting = q_still && (fusion_id != FUSION_VQF || vqf_get_rest_detected());
+	if (!resting)
+		memcpy(rest_q, q, sizeof(rest_q));
 	if (!calibrating && resting)
 	{
 		int64_t last_data_delta = k_uptime_get() - last_data_time;
@@ -833,6 +838,15 @@ void sensor_loop(void)
 #if DEBUG
 			int64_t loop_begin = k_uptime_ticks();
 #endif
+			// Apply any deferred fusion invalidation safely on sensor_thread
+			if (atomic_cas(&fusion_invalidate_pending, 1, 0))
+			{
+				sensor_fusion->init(gyro_actual_time, accel_actual_time, mag_actual_time);
+				float g_off[3] = {0};
+				sensor_fusion->set_gyro_bias(g_off);
+				sensor_retained_write();
+			}
+
 			// Resume devices
 			sys_interface_resume();
 
@@ -840,25 +854,24 @@ void sensor_loop(void)
 			bool reconfig = last_sensor_mode != sensor_mode;
 			last_sensor_mode = sensor_mode;
 
-			// Reading IMUs will take between 2.5ms (~7 samples, low noise) - 7ms (~33 samples, low power)
-			// Magneto sample will take ~400us
-			// Fusing data will take between 100us (~7 samples, low noise) - 500us (~33 samples, low power) for xiofusion
-			// TODO: on any errors set main_ok false and skip (make functions return nonzero)
-
-			// Read IMU temperature
-			err = sensor_imu->temp_read(&temp);
-			if (!err)
+			// Read IMU temperature at 10 Hz (removes >94% of redundant I2C/SPI bus reads)
+			if (last_temp_time == 0 || (time_begin - last_temp_time) >= 100)
 			{
-				last_temp_time = k_uptime_get();
-				connection_update_sensor_temp(temp);
-				if (fusion_id == FUSION_VQF)
-					vqf_update_temp(temp);
+				err = sensor_imu->temp_read(&temp);
+				if (!err)
+				{
+					last_temp_time = k_uptime_get();
+					connection_update_sensor_temp(temp);
+					if (fusion_id == FUSION_VQF)
+						vqf_update_temp(temp);
+				}
 			}
 
-			// Read IMU (FIFO) using static buffer (avoids ~166Hz heap alloc/free and NULL-deref risk)
+			// Read IMU (FIFO) using full static buffer (avoids artificial 1024 B drain cap)
 			static uint8_t raw_data[1900];
-			uint16_t data_size = CONFIG_1_SETTINGS_READ(CONFIG_1_SENSOR_USE_LOW_POWER_2) ? sizeof(raw_data) : 1024;
-			uint16_t packets = sensor_imu->data_read(raw_data, data_size);
+			uint16_t packets = sensor_imu->data_read(raw_data, sizeof(raw_data));
+			if (fusion_id == FUSION_VQF && (reconfig || packets == 0))
+				vqf_reset_prev_gyr();
 
 			// Debug info
 #if DEBUG
@@ -1082,8 +1095,8 @@ void sensor_loop(void)
 
 			sensor_update_sensor_state();
 
-			// Update orientation (tighter 0.0002 ~= 0.023 deg deadzone eliminates slow-motion micro-stepping)
-			bool send_quat_data = !q_epsilon(q, last_q, 0.0002);
+			// Update orientation (0.0003 rad ~= 0.017 deg deadzone eliminates slow-motion micro-stepping without noise spam)
+			bool send_quat_data = !q_epsilon(q, last_q, 0.0003);
 			bool send_lin_accel_data = !v_epsilon(lin_a, last_lin_a, 0.05);
 			if (send_quat_data || send_lin_accel_data)
 			{
@@ -1133,22 +1146,10 @@ void sensor_loop(void)
 		}
 
 #if IMU_INT_EXISTS
-		sensor_data_time = 0; // reset data time
-		if (!main_wfi)
+		if (k_sem_take(&sensor_int_sem, K_MSEC(sensor_update_time_ms + 10)) != 0)
 		{
-			main_wfi = true; // TODO: this is terrible
-			k_msleep(sensor_update_time_ms + 10); // will be resumed by interrupt // TODO: dont use hard timeout
-			if (main_wfi) // timeout
-			{
-				LOG_WRN("Sensor interrupt timeout");
-				main_wfi = false;
-			}
-		}
-		else // if signal was sent during processing, loop immediately to catch up (I2C could cause this to happen constantly)
-		{
-			LOG_DBG("Sensor interrupt triggered during loop");
-			k_yield();
-			main_wfi = false;
+			LOG_WRN("Sensor interrupt timeout");
+			sensor_data_time = 0;
 		}
 #else
 		// TODO: old behavior
@@ -1189,6 +1190,7 @@ void main_imu_resume(void)
 {
 	if (!main_suspended) // not suspended
 		return;
+	main_suspended = false;
 	k_thread_resume(&sensor_thread_id);
 	LOG_INF("Resumed sensor thread");
 }
@@ -1196,7 +1198,13 @@ void main_imu_resume(void)
 void main_imu_wakeup(void)
 {
 	if (!main_suspended) // don't wake up if pending suspension
+	{
+#if IMU_INT_EXISTS
+		k_sem_give(&sensor_int_sem);
+#else
 		k_wakeup(&sensor_thread_id);
+#endif
+	}
 }
 
 void main_imu_restart(void)

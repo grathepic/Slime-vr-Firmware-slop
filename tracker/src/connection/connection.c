@@ -29,7 +29,9 @@
 #include "system/battery_tracker.h"
 #include "system/clocks.h"
 
+#include <math.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
 
 #define ALWAYS_SEND false
@@ -44,8 +46,12 @@ static uint8_t data_buffer_position = 0;
 static int64_t last_data_time = 0;
 static uint8_t packet_sequence = 0;
 static bool allow_packet_bundling = false; // Can only be used with new server and dongle
-static bool motion_acked = false;
+static volatile bool motion_acked = false;
 static enum esb_protocol_version server_protocol = P_VERSION_LEGACY;
+static int64_t last_info_time = 0;
+static int64_t last_info2_time = 0;
+static int64_t last_status_time = 0;
+static int64_t last_status2_time = 0;
 
 LOG_MODULE_REGISTER(connection, LOG_LEVEL_INF);
 
@@ -65,6 +71,7 @@ uint8_t connection_get_id(void)
 void connection_set_id(uint8_t id)
 {
 	tracker_id = id;
+	last_info_time = 0; // send initial battery/temp promptly on (re)connect
 }
 
 void connection_update_sensor_ids(int imu, int mag)
@@ -86,11 +93,13 @@ static bool send_precise_quat;
 void connection_update_sensor_data(float *q, float *a, int64_t data_time)
 {
 	// data_time is in system ticks, nonzero means valid measurement
-	// TODO: use data_time to measure latency! the latency should be calculated up to before radio sent data
+	int64_t now = k_uptime_get();
+	unsigned int key = irq_lock();
 	send_precise_quat = q_epsilon(q, sensor_q, 0.005);
 	memcpy(sensor_q, q, sizeof(sensor_q));
 	memcpy(sensor_a, a, sizeof(sensor_a));
-	quat_update_time = k_uptime_get();
+	quat_update_time = now;
+	irq_unlock(key);
 }
 
 static int64_t mag_update_time = 0;
@@ -98,12 +107,17 @@ static int64_t last_mag_time = 0;
 
 void connection_update_sensor_mag(float *m)
 {
+	int64_t now = k_uptime_get();
+	unsigned int key = irq_lock();
 	memcpy(sensor_m, m, sizeof(sensor_m));
-	mag_update_time = k_uptime_get();
+	mag_update_time = now;
+	irq_unlock(key);
 }
 
 void connection_update_sensor_temp(float temp)
 {
+	if (!isfinite(temp))
+		return;
 	// sensor_temp == zero means no data
 	if (temp < -38.5f)
 		sensor_temp = 1;
@@ -117,36 +131,51 @@ static int64_t timeout_time = INT64_MAX;
 
 void connection_update_sensor_timeout_time(int64_t timeout)
 {
+	unsigned int key = irq_lock();
 	timeout_time = timeout;
+	irq_unlock(key);
 }
 
 void connection_update_battery(bool battery_available, bool plugged, bool charged, uint32_t battery_pptt, int battery_mV) // format for packet send
 {
-	if (!battery_available) // No battery, and voltage is <=1500mV
+	static bool last_plugged = false;
+	static bool last_charged = false;
+	uint8_t new_batt = 0;
+	uint8_t new_batt_v = 0;
+
+	if (battery_available) // battery available and voltage >1500mV
 	{
-		batt = 0;
-		batt_v = 0;
-		return;
+		if (battery_pptt > 10000)
+			battery_pptt = 10000;
+		battery_pptt /= 100;
+		new_batt = (uint8_t)battery_pptt | 0x80; // battery_available, server will show a battery indicator
+
+		if (charged) // 255, server will show fully charged indicator
+			new_batt = 255;
+
+		if (plugged) // Charging
+			battery_mV = MAX(battery_mV, 4310); // server will show a charging indicator
+
+		battery_mV /= 10;
+		battery_mV -= 245;
+		if (battery_mV < 0)
+			new_batt_v = 0;
+		else if (battery_mV > 255)
+			new_batt_v = 255;
+		else
+			new_batt_v = (uint8_t)battery_mV; // 0-255 -> 2.45-5.00V
 	}
 
-	battery_pptt /= 100;
-	batt = battery_pptt;
-	batt |= 0x80; // battery_available, server will show a battery indicator
-
-	if (charged) // 255, server will show fully charged indicator (not yet)
-		batt = 255;
-
-	if (plugged) // Charging
-		battery_mV = MAX(battery_mV, 4310); // server will show a charging indicator
-
-	battery_mV /= 10;
-	battery_mV -= 245;
-	if (battery_mV < 0) // Very dead but it is what it is
-		batt_v = 0;
-	else if (battery_mV > 255)
-		batt_v = 255;
-	else
-		batt_v = battery_mV; // 0-255 -> 2.45-5.00V
+	unsigned int key = irq_lock();
+	batt = new_batt;
+	batt_v = new_batt_v;
+	if (plugged != last_plugged || charged != last_charged)
+	{
+		last_plugged = plugged;
+		last_charged = charged;
+		last_info_time = 0; // push charging state transition to server immediately
+	}
+	irq_unlock(key);
 }
 
 void connection_update_status(int status)
@@ -159,8 +188,11 @@ static int64_t button_update_time = 0;
 
 void connection_update_button(int button)
 {
+	int64_t now = k_uptime_get();
+	unsigned int key = irq_lock();
 	tracker_button = button;
-	button_update_time = k_uptime_get();
+	button_update_time = now;
+	irq_unlock(key);
 }
 
 static bool shutdown = false;
@@ -256,49 +288,54 @@ bool connection_write_packet_0() // device info
 
 bool connection_write_packet_1() // full precision quat and accel
 {
+	float q[4], a[3];
+	unsigned int key = irq_lock();
+	memcpy(q, sensor_q, sizeof(q));
+	memcpy(a, sensor_a, sizeof(a));
+	irq_unlock(key);
+
 	uint8_t data[16] = {0};
 	data[0] = 1; // packet 1
 	data[1] = tracker_id;
-	uint16_t *buf = (uint16_t *)&data[2];
-	buf[0] = TO_FIXED_15(sensor_q[1]); // ±1.0
-	buf[1] = TO_FIXED_15(sensor_q[2]);
-	buf[2] = TO_FIXED_15(sensor_q[3]);
-	buf[3] = TO_FIXED_15(sensor_q[0]);
-	buf[4] = TO_FIXED_7(sensor_a[0]); // range is ±256m/s² or ±26.1g
-	buf[5] = TO_FIXED_7(sensor_a[1]);
-	buf[6] = TO_FIXED_7(sensor_a[2]);
+	sys_put_le16(TO_FIXED_15(q[1]), &data[2]); // ±1.0
+	sys_put_le16(TO_FIXED_15(q[2]), &data[4]);
+	sys_put_le16(TO_FIXED_15(q[3]), &data[6]);
+	sys_put_le16(TO_FIXED_15(q[0]), &data[8]);
+	sys_put_le16(TO_FIXED_7(a[0]), &data[10]); // range is ±256m/s² or ±26.1g
+	sys_put_le16(TO_FIXED_7(a[1]), &data[12]);
+	sys_put_le16(TO_FIXED_7(a[2]), &data[14]);
 	motion_acked = false;
 	return data_buffer_write(data, sizeof(data));
 }
 
 bool connection_write_packet_2() // reduced precision quat and accel with battery, temp, and rssi
 {
+	float q[4], a[3];
+	uint8_t cur_batt, cur_batt_v, cur_temp;
+	unsigned int key = irq_lock();
+	memcpy(q, sensor_q, sizeof(q));
+	memcpy(a, sensor_a, sizeof(a));
+	cur_batt = batt;
+	cur_batt_v = batt_v;
+	cur_temp = sensor_temp;
+	irq_unlock(key);
+
 	uint8_t data[16] = {0};
 	data[0] = 2; // packet 2
 	data[1] = tracker_id;
-	data[2] = batt;
-	data[3] = batt_v;
-	data[4] = sensor_temp; // temp
+	data[2] = cur_batt;
+	data[3] = cur_batt_v;
+	data[4] = cur_temp; // temp
 	float v[3] = {0};
-	q_fem(sensor_q, v); // exponential map
+	q_fem(q, v); // exponential map
 	for (int i = 0; i < 3; i++)
 		v[i] = (v[i] + 1) / 2; // map -1-1 to 0-1
 	uint16_t v_buf[3] = {SATURATE_UINT10((1 << 10) * v[0]), SATURATE_UINT11((1 << 11) * v[1]), SATURATE_UINT11((1 << 11) * v[2])}; // fill 32 bits
-	uint32_t *q_buf = (uint32_t *)&data[5];
-	*q_buf = v_buf[0] | (v_buf[1] << 10) | (v_buf[2] << 21);
-
-//	v[0] = FIXED_10_TO_DOUBLE(*q_buf & 1023);
-//	v[1] = FIXED_11_TO_DOUBLE((*q_buf >> 10) & 2047);
-//	v[2] = FIXED_11_TO_DOUBLE((*q_buf >> 21) & 2047);
-//	for (int i = 0; i < 3; i++)
-//	v[i] = v[i] * 2 - 1;
-//	float q[4] = {0};
-//	q_iem(v, q); // inverse exponential map
-
-	uint16_t *buf = (uint16_t *)&data[9];
-	buf[0] = TO_FIXED_7(sensor_a[0]);
-	buf[1] = TO_FIXED_7(sensor_a[1]);
-	buf[2] = TO_FIXED_7(sensor_a[2]);
+	uint32_t q_packed = (uint32_t)v_buf[0] | ((uint32_t)v_buf[1] << 10) | ((uint32_t)v_buf[2] << 21);
+	sys_put_le32(q_packed, &data[5]);
+	sys_put_le16(TO_FIXED_7(a[0]), &data[9]);
+	sys_put_le16(TO_FIXED_7(a[1]), &data[11]);
+	sys_put_le16(TO_FIXED_7(a[2]), &data[13]);
 	data[15] = 0; // rssi (supplied by receiver)
 	motion_acked = false;
 	return data_buffer_write(data, sizeof(data));
@@ -328,94 +365,121 @@ bool connection_write_packet_3() // status
 
 bool connection_write_packet_4() // full precision quat and magnetometer
 {
+	float q[4], m[3];
+	unsigned int key = irq_lock();
+	memcpy(q, sensor_q, sizeof(q));
+	memcpy(m, sensor_m, sizeof(m));
+	irq_unlock(key);
+
 	uint8_t data[16] = {0};
 	data[0] = 4; // packet 4
 	data[1] = tracker_id;
-	uint16_t *buf = (uint16_t *)&data[2];
-	buf[0] = TO_FIXED_15(sensor_q[1]);
-	buf[1] = TO_FIXED_15(sensor_q[2]);
-	buf[2] = TO_FIXED_15(sensor_q[3]);
-	buf[3] = TO_FIXED_15(sensor_q[0]);
-	buf[4] = TO_FIXED_10(sensor_m[0]); // range is ±32G
-	buf[5] = TO_FIXED_10(sensor_m[1]);
-	buf[6] = TO_FIXED_10(sensor_m[2]);
+	sys_put_le16(TO_FIXED_15(q[1]), &data[2]);
+	sys_put_le16(TO_FIXED_15(q[2]), &data[4]);
+	sys_put_le16(TO_FIXED_15(q[3]), &data[6]);
+	sys_put_le16(TO_FIXED_15(q[0]), &data[8]);
+	sys_put_le16(TO_FIXED_10(m[0]), &data[10]); // range is ±32G
+	sys_put_le16(TO_FIXED_10(m[1]), &data[12]);
+	sys_put_le16(TO_FIXED_10(m[2]), &data[14]);
 	motion_acked = false;
 	return data_buffer_write(data, sizeof(data));
 }
 
-bool connection_write_packet_5() // runtime
+bool connection_write_packet_5() // runtime (uses lock-free cached estimate, never reads NVS from esb_thread)
 {
 	uint8_t data[16] = {0};
 	data[0] = 5; // packet 5
 	data[1] = tracker_id;
-	int64_t *buf = (int64_t *)&data[2];
+	int64_t runtime_us;
 	if (sys_get_valid_battery_pptt() >= 0)
-		*buf = k_ticks_to_us_floor64(sys_get_battery_remaining_time_estimate());
+		runtime_us = (int64_t)k_ticks_to_us_floor64(sys_get_cached_battery_remaining_time());
 	else
-		*buf = -1; // no valid reading yet, but previous estimate may still be valid
+		runtime_us = -1; // no valid reading yet, but previous estimate may still be valid
+	sys_put_le64((uint64_t)runtime_us, &data[2]);
 	return data_buffer_write(data, sizeof(data));
 }
 
-bool connection_write_packet_6() // reduced precision quat and accel with button and sleep time
+bool connection_write_packet_6() // button and sleep time
 {
+	unsigned int key = irq_lock();
+	int64_t cur_timeout = timeout_time;
+	uint8_t cur_btn = tracker_button;
+	int64_t cur_btn_time = button_update_time;
+	irq_unlock(key);
+
 	uint8_t data[16] = {0};
 	data[0] = 6; // packet 6
 	data[1] = tracker_id;
-	data[2] = tracker_button;
-	uint16_t *buf = (uint16_t *)&data[3];
+	data[2] = cur_btn;
+	uint16_t tout;
 	if (shutdown)
-		*buf = 1;
-	else if (timeout_time <= 1)
-		*buf = 1;
-	else if (timeout_time >= UINT16_MAX)
-		*buf = UINT16_MAX;
+		tout = 1;
+	else if (cur_timeout <= 1)
+		tout = 1;
+	else if (cur_timeout >= UINT16_MAX)
+		tout = UINT16_MAX;
 	else
-		*buf = (uint16_t)timeout_time;
-	if (k_ticks_to_ms_floor64(sys_get_battery_remaining_time_estimate()) < 60000 && *buf == UINT16_MAX)
-		*buf = UINT16_MAX - 1;
+		tout = (uint16_t)cur_timeout;
+	uint64_t rem = sys_get_cached_battery_remaining_time();
+	if (rem > 0 && k_ticks_to_ms_floor64(rem) < 60000 && tout == UINT16_MAX)
+		tout = UINT16_MAX - 1;
+	sys_put_le16(tout, &data[3]);
 	data[15] = 0; // rssi (supplied by receiver)
-	if (tracker_button && k_uptime_get() > button_update_time + 1000) // attempt to send button press for 1000 ms
+	if (cur_btn && k_uptime_get() > cur_btn_time + 1000) // attempt to send button press for 1000 ms
 	{
+		key = irq_lock();
 		tracker_button = 0;
 		button_update_time = 0;
+		irq_unlock(key);
 	}
-	motion_acked = false;
 	return data_buffer_write(data, sizeof(data));
 }
 
-bool connection_write_packet_7() // button and sleep time
+bool connection_write_packet_7() // reduced precision quat and accel with button and sleep time
 {
+	float q[4], a[3];
+	unsigned int key = irq_lock();
+	memcpy(q, sensor_q, sizeof(q));
+	memcpy(a, sensor_a, sizeof(a));
+	int64_t cur_timeout = timeout_time;
+	uint8_t cur_btn = tracker_button;
+	int64_t cur_btn_time = button_update_time;
+	irq_unlock(key);
+
 	uint8_t data[16] = {0};
 	data[0] = 7; // packet 7
 	data[1] = tracker_id;
-	data[2] = tracker_button;
-	uint16_t *buf = (uint16_t *)&data[3];
+	data[2] = cur_btn;
+	uint16_t tout;
 	if (shutdown)
-		*buf = 1;
-	else if (timeout_time <= 1)
-		*buf = 1;
-	else if (timeout_time >= UINT16_MAX)
-		*buf = UINT16_MAX;
+		tout = 1;
+	else if (cur_timeout <= 1)
+		tout = 1;
+	else if (cur_timeout >= UINT16_MAX)
+		tout = UINT16_MAX;
 	else
-		*buf = (uint16_t)timeout_time;
-	if (k_ticks_to_ms_floor64(sys_get_battery_remaining_time_estimate()) < 60000 && *buf == UINT16_MAX)
-		*buf = UINT16_MAX - 1;
+		tout = (uint16_t)cur_timeout;
+	uint64_t rem = sys_get_cached_battery_remaining_time();
+	if (rem > 0 && k_ticks_to_ms_floor64(rem) < 60000 && tout == UINT16_MAX)
+		tout = UINT16_MAX - 1;
+	sys_put_le16(tout, &data[3]);
 	float v[3] = {0};
-	q_fem(sensor_q, v); // exponential map
+	q_fem(q, v); // exponential map
 	for (int i = 0; i < 3; i++)
 		v[i] = (v[i] + 1) / 2; // map -1-1 to 0-1
 	uint16_t v_buf[3] = {SATURATE_UINT10((1 << 10) * v[0]), SATURATE_UINT11((1 << 11) * v[1]), SATURATE_UINT11((1 << 11) * v[2])}; // fill 32 bits
-	uint32_t *q_buf = (uint32_t *)&data[5];
-	*q_buf = v_buf[0] | (v_buf[1] << 10) | (v_buf[2] << 21);
-	buf = (uint16_t *)&data[9];
-	buf[0] = TO_FIXED_7(sensor_a[0]);
-	buf[1] = TO_FIXED_7(sensor_a[1]);
-	buf[2] = TO_FIXED_7(sensor_a[2]);
+	uint32_t q_packed = (uint32_t)v_buf[0] | ((uint32_t)v_buf[1] << 10) | ((uint32_t)v_buf[2] << 21);
+	sys_put_le32(q_packed, &data[5]);
+	sys_put_le16(TO_FIXED_7(a[0]), &data[9]);
+	sys_put_le16(TO_FIXED_7(a[1]), &data[11]);
+	sys_put_le16(TO_FIXED_7(a[2]), &data[13]);
 	data[15] = 0; // rssi (supplied by receiver)
-	if (tracker_button && k_uptime_get() > button_update_time + 1000) // attempt to send button press for 1000 ms
+	if (cur_btn && k_uptime_get() > cur_btn_time + 1000) // attempt to send button press for 1000 ms
 	{
+		key = irq_lock();
 		tracker_button = 0;
 		button_update_time = 0;
+		irq_unlock(key);
 	}
 	motion_acked = false;
 	return data_buffer_write(data, sizeof(data));
@@ -483,12 +547,15 @@ void connection_hello(uint8_t * data, uint8_t length) {
 }
 
 void connection_packet_received(uint8_t * data, uint8_t length) {
+	if (length < 3) {
+		return;
+	}
 	if(tracker_id != data[2]) {
 		LOG_WRN("Received packet for wrong tracker id: %d != %d", data[2], tracker_id);
 		return;
 	}
 	// TODO Check sequence for packet loss statistics
-	switch(data[3]) {
+	switch(data[1]) {
 		case ESB_PACKET_LED_CONTROL:
 			connection_led_control(data, length);
 		break;
@@ -498,16 +565,42 @@ void connection_packet_received(uint8_t * data, uint8_t length) {
 	}
 }
 
-// TODO: use timing from IMU to get actual delay in tracking
-// TODO: queue packets directly for HID, or maintain separate loop while connected by USB
+bool connection_has_pending_data(void)
+{
+	int64_t now = k_uptime_get();
+	unsigned int key = irq_lock();
+	bool has_quat = (quat_update_time != 0);
+	bool has_mag = (mag_update_time != 0);
+	bool has_btn = (tracker_button != 0);
+	irq_unlock(key);
 
-static int64_t last_info_time = 0;
-static int64_t last_info2_time = 0;
-static int64_t last_status_time = 0;
-static int64_t last_status2_time = 0;
+	if (k_msgq_num_used_get(&send_packets) > 0)
+		return true;
+	if (has_quat || !motion_acked || ALWAYS_SEND)
+		return true;
+	if (has_mag && (now - last_mag_time > 200))
+		return true;
+	if (now - last_status_time > 1000)
+		return true;
+	if (now - last_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
+		return true;
+	if (now - last_info2_time > (has_btn ? 100 : 1000))
+		return true;
+	if (now - last_status2_time > 1000)
+		return true;
+	return false;
+}
 
 bool connection_process(void)
 {
+	int64_t now = k_uptime_get();
+	unsigned int key = irq_lock();
+	bool has_quat = (quat_update_time != 0);
+	bool has_mag = (mag_update_time != 0);
+	bool precise = send_precise_quat;
+	bool has_btn = (tracker_button != 0);
+	irq_unlock(key);
+
 	bool packet_written = false;
 	// Have packets in buffer, send them first
 	if(k_msgq_num_used_get(&send_packets) > 0) {
@@ -526,65 +619,115 @@ bool connection_process(void)
 		// Nothing
 	}
 	// Didn't send status in 2 seconds, prioritize it
-	else if (k_uptime_get() - last_status_time > 2000)
+	else if (now - last_status_time > 2000)
 	{
-		last_status_time = k_uptime_get();
+		last_status_time = now;
 		connection_write_packet_3();
+	}
+	// Guarantee battery/temp telemetry every 5 s even during continuous slow precise-quat VR motion
+	else if (now - last_info_time > 5000)
+	{
+		last_info_time = now;
+		if (has_quat && !precise)
+		{
+			key = irq_lock();
+			quat_update_time = 0;
+			irq_unlock(key);
+			last_quat_time = now;
+			connection_write_packet_2();
+		}
+		else
+		{
+			connection_write_packet_0();
+		}
+	}
+	// Send button press promptly regardless of send_precise_quat
+	else if (has_btn && now - last_info2_time > 100)
+	{
+		last_info2_time = now;
+		if (has_quat && !precise)
+		{
+			key = irq_lock();
+			quat_update_time = 0;
+			irq_unlock(key);
+			last_quat_time = now;
+			connection_write_packet_7();
+		}
+		else
+		{
+			connection_write_packet_6();
+		}
+	}
+	// Guarantee remaining runtime update every 10 s during continuous motion
+	else if (now - last_status2_time > 10000)
+	{
+		last_status2_time = now;
+		connection_write_packet_5();
 	}
 	// mag is higher priority (skip accel, quat is full precision)
-	else if (mag_update_time && k_uptime_get() - last_mag_time > 200)
+	else if (has_mag && now - last_mag_time > 200)
 	{
-		mag_update_time = 0; // data has been sent
-		last_mag_time = k_uptime_get();
+		key = irq_lock();
+		mag_update_time = 0;
+		irq_unlock(key);
+		last_mag_time = now;
 		connection_write_packet_4();
 	}
-	// Send battery/temp packet_2 at 1 Hz during motion so ~98% of motion packets use full-precision Q15 packet_1
-	else if (quat_update_time && !send_precise_quat && k_uptime_get() - last_info_time > 1000)
+	// Send battery/temp packet_2 at 1 Hz during faster motion so ~98% of motion packets use full-precision Q15 packet_1
+	else if (has_quat && !precise && now - last_info_time > 1000)
 	{
+		key = irq_lock();
 		quat_update_time = 0;
-		last_quat_time = k_uptime_get();
-		last_info_time = k_uptime_get();
+		irq_unlock(key);
+		last_quat_time = now;
+		last_info_time = now;
 		connection_write_packet_2();
 	}
-	// Send button/sleep packet_7 immediately when a button event is active, otherwise at 1 Hz
-	else if (quat_update_time && !send_precise_quat && k_uptime_get() - last_info2_time > (tracker_button ? 100 : 1000))
+	// Send button/sleep packet_7 at 1 Hz during faster motion
+	else if (has_quat && !precise && now - last_info2_time > 1000)
 	{
+		key = irq_lock();
 		quat_update_time = 0;
-		last_quat_time = k_uptime_get();
-		last_info2_time = k_uptime_get();
+		irq_unlock(key);
+		last_quat_time = now;
+		last_info2_time = now;
 		connection_write_packet_7();
 	}
-	// send quat otherwise
-	else if (quat_update_time)
+	// send full-precision Q15 quat otherwise
+	else if (has_quat)
 	{
+		key = irq_lock();
 		quat_update_time = 0;
-		last_quat_time = k_uptime_get();
+		irq_unlock(key);
+		last_quat_time = now;
 		connection_write_packet_1();
 	}
-	else if (k_uptime_get() - last_status_time > 1000)
+	else if (now - last_status_time > 1000)
 	{
-		last_status_time = k_uptime_get();
+		last_status_time = now;
 		connection_write_packet_3();
 	}
-	else if (k_uptime_get() - last_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
+	else if (now - last_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
 	{
-		last_info_time = k_uptime_get();
+		last_info_time = now;
 		connection_write_packet_0();
 	}
-	else if (k_uptime_get() - last_info2_time > (tracker_button ? 100 : 1000))
+	else if (now - last_info2_time > 1000)
 	{
-		last_info2_time = k_uptime_get();
+		last_info2_time = now;
 		connection_write_packet_6();
 	}
-	else if (k_uptime_get() - last_status2_time > 1000)
+	else if (now - last_status2_time > 1000)
 	{
-		last_status2_time = k_uptime_get();
+		last_status2_time = now;
 		connection_write_packet_5();
 	}
 	else if(!motion_acked || ALWAYS_SEND) // Didn't ack last motion packet, will send rotation again
 	{
+		key = irq_lock();
 		quat_update_time = 0;
-		last_quat_time = k_uptime_get();
+		irq_unlock(key);
+		last_quat_time = now;
 		connection_write_packet_1();
 	}
 

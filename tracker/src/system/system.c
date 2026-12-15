@@ -1,6 +1,7 @@
 #include "globals.h"
 #include "sensor/sensor.h"
 #include "sensor/calibration.h"
+#include "sensor/fusion/vqf/vqf.h"
 #include "connection/connection.h"
 #include "connection/esb.h"
 #include "connection/pairing.h"
@@ -30,12 +31,12 @@ static struct nvs_fs fs;
 LOG_MODULE_REGISTER(system, LOG_LEVEL_INF);
 
 static void temp_thread(void);
-K_THREAD_DEFINE(temp_thread_id, 256, temp_thread, NULL, NULL, NULL, TEMP_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(temp_thread_id, 512, temp_thread, NULL, NULL, NULL, TEMP_THREAD_PRIORITY, 0, 0);
 
 #if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios) // Alternate button if available to use as "reset key"
 #define BUTTON_EXISTS true
 static void button_thread(void);
-K_THREAD_DEFINE(button_thread_id, 256, button_thread, NULL, NULL, NULL, BUTTON_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(button_thread_id, 512, button_thread, NULL, NULL, NULL, BUTTON_THREAD_PRIORITY, 0, 0);
 #else
 #pragma message "Button GPIO does not exist"
 #endif
@@ -143,28 +144,38 @@ void configure_sense_pins(void)
 }
 
 static bool nvs_init = false;
+static K_MUTEX_DEFINE(nvs_init_mutex);
 
 static inline void sys_nvs_init(void)
 {
 	if (nvs_init)
 		return;
+	k_mutex_lock(&nvs_init_mutex, K_FOREVER);
+	if (nvs_init)
+	{
+		k_mutex_unlock(&nvs_init_mutex);
+		return;
+	}
 	struct flash_pages_info info;
 	fs.flash_device = NVS_PARTITION_DEVICE;
 	fs.offset = NVS_PARTITION_OFFSET; // starting at NVS_PARTITION_OFFSET
 	if (flash_get_page_info_by_offs(fs.flash_device, fs.offset, &info))
 	{
 		LOG_ERR("Failed to get page info");
+		k_mutex_unlock(&nvs_init_mutex);
 		return;
 	}
 	fs.sector_size = info.size; // sector_size equal to the pagesize
-	fs.sector_count = 4U; // 4 sectors
+	fs.sector_count = MIN(4U, NVS_PARTITION_SIZE / info.size);
 	int err = nvs_mount(&fs);
 	if (err)
 	{
 		LOG_ERR("Failed to mount NVS");
+		k_mutex_unlock(&nvs_init_mutex);
 		return;
 	}
 	nvs_init = true;
+	k_mutex_unlock(&nvs_init_mutex);
 }
 
 static bool ram_retention_valid = false;
@@ -284,11 +295,14 @@ void sys_clear(void)
 	printk("Resetting NVS and retained\n");
 
 	sys_nvs_init();
+	uint32_t saved_ts = retained->build_timestamp;
 	memset(retained, 0, sizeof(*retained));
+	retained->build_timestamp = saved_ts;
 	nvs_clear(&fs);
+	nvs_init = false;
+	vqf_reset_tcal();
 	config_settings_init();
 	retained_update();
-	nvs_init = false;
 	reset_confirm = false;
 	LOG_INF("NVS and retained reset");
 }
@@ -322,8 +336,8 @@ int set_sensor_clock(bool enable, float rate, float *actual_rate)
 
 #if BUTTON_EXISTS // Alternate button if available to use as "reset key"
 static const struct gpio_dt_spec button0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
-static int64_t press_time = 0;
-static int64_t last_press_duration = 0;
+static volatile int64_t press_time = 0;
+static volatile int64_t last_press_duration = 0;
 bool button_held_from_init = false;
 
 static void button_interrupt_handler(const struct device *dev, struct gpio_callback *cb, uint32_t pins)

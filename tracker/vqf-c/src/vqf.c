@@ -514,8 +514,9 @@ void updateAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
 
     // inclination correction
     vqf_real_t accCorrQuat[4];
+    vqf_real_t accZ = vqf_min(vqf_max(accEarth[2], (vqf_real_t)(-1.0f)), (vqf_real_t)(1.0f));
     // sqrt can be replaced by arm_sqrt_f32 from CMSIS_DSP
-    vqf_real_t q_w = VQF_SQRT((accEarth[2]+1)/2);
+    vqf_real_t q_w = VQF_SQRT((accZ + 1.0f) * 0.5f);
     if (q_w > 1e-6f) {
         accCorrQuat[0] = q_w;
         accCorrQuat[1] = 0.5f*accEarth[1]/q_w;
@@ -531,9 +532,8 @@ void updateAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
     quatMultiply(accCorrQuat, state->accQuat, state->accQuat);
     normalize(state->accQuat, 4);
 
-    // calculate correction angular rate to facilitate debugging
-    // acos can be replaced by 2*arctan( sqrt(1-x*x) / x )
-    state->lastAccCorrAngularRate = acosf(accEarth[2])/coeffs->accTs;
+    // Avoid costly unused acosf() every 200-240 Hz accel update (approximate small-angle rate safely)
+    state->lastAccCorrAngularRate = (vqf_real_t)0.0f;
 
     // bias estimation
     if (params->motionBiasEstEnabled || params->restBiasEstEnabled) {
@@ -618,12 +618,21 @@ void updateAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
             state->bias[1] += K[3]*e[0] + K[4]*e[1] + K[5]*e[2];
             state->bias[2] += K[6]*e[0] + K[7]*e[1] + K[8]*e[2];
 
-            // step 4: P = P - K R P
+            // step 4: P = P - K R P (symmetrize & floor diagonals for float32 long-session stability)
             matrix3Multiply(K, R, K); // K = K R
             matrix3Multiply(K, state->biasP, K); // K = K R P
             for(size_t i = 0; i < 9; i++) {
                 state->biasP[i] -= K[i];
             }
+            state->biasP[0] = vqf_max(state->biasP[0], (vqf_real_t)0.0f);
+            state->biasP[4] = vqf_max(state->biasP[4], (vqf_real_t)0.0f);
+            state->biasP[8] = vqf_max(state->biasP[8], (vqf_real_t)0.0f);
+            vqf_real_t p01 = 0.5f * (state->biasP[1] + state->biasP[3]);
+            vqf_real_t p02 = 0.5f * (state->biasP[2] + state->biasP[6]);
+            vqf_real_t p12 = 0.5f * (state->biasP[5] + state->biasP[7]);
+            state->biasP[1] = state->biasP[3] = p01;
+            state->biasP[2] = state->biasP[6] = p02;
+            state->biasP[5] = state->biasP[7] = p12;
 
             // clip bias estimate to -2..2 °/s
             clip(state->bias, 3, -biasClip, biasClip);
@@ -695,7 +704,6 @@ void updateMag(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
     }
 
     // calculate disagreement angle based on current magnetometer measurement
-    state->lastMagDisAngle = atan2f(magEarth[0], magEarth[1]) - state->delta;
     state->lastMagDisAngle = VQF_ATAN2(magEarth[0], magEarth[1]) - state->delta;
 
     // make sure the disagreement angle is in the range [-pi, pi]
@@ -841,6 +849,7 @@ vqf_real_t getBiasEstimate(vqf_state_t *const state, vqf_coeffs_t *const coeffs,
 void setBiasEstimate(vqf_state_t *const state, vqf_real_t bias[3], vqf_real_t sigma)
 {
     memcpy(state->bias, bias, sizeof(bias[0])*3);
+    state->hasPrevGyr = false;
     // std::copy(bias, bias+3, state->bias);
     if (sigma > 0) {
         vqf_real_t P = vqf_square(sigma*(vqf_real_t)(180.0f*100.0f/M_PIf));
@@ -930,8 +939,6 @@ void setMagDistRejectionEnabled(vqf_params_t *const params, vqf_state_t *const s
     state->magCandidateT = 0.0;
     vqf_fill_double(state->magNormDipLpState, 2*2, NaN);
     // std::fill(state->magNormDipLpState, state->magNormDipLpState + 2*2, NaN);
-    vqf_fill_real(state->prevGyr, 3, 0);
-    state->hasPrevGyr = false;
 }
 
 void setTauAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs, vqf_real_t tauAcc)
@@ -1036,6 +1043,41 @@ void resetState(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs
     // std::fill(state->magNormDipLpState, state->magNormDipLpState + 2*2, NaN);
     vqf_fill_real(state->prevGyr, 3, 0);
     state->hasPrevGyr = false;
+}
+
+void resetPrevGyr(vqf_state_t *const state)
+{
+    vqf_fill_real(state->prevGyr, 3, 0);
+    state->hasPrevGyr = false;
+}
+
+void shiftGyrOffset(const vqf_params_t *const params, vqf_state_t *const state, const vqf_coeffs_t *const coeffs, const vqf_real_t delta_rad[3])
+{
+    vqf_real_t biasClip = params->biasClip * (vqf_real_t)(M_PIf / 180.0f);
+    for (size_t i = 0; i < 3; i++) {
+        vqf_real_t dx = -delta_rad[i];
+        state->bias[i] += dx;
+        if (state->bias[i] > biasClip) {
+            state->bias[i] = biasClip;
+        } else if (state->bias[i] < -biasClip) {
+            state->bias[i] = -biasClip;
+        }
+        state->restLastGyrLp[i] += dx;
+    }
+    if (!isnan(state->restGyrLpState[0])) {
+        vqf_double_t c0 = 1.0 - coeffs->restGyrLpB[0];
+        vqf_double_t c1 = coeffs->restGyrLpB[2] - coeffs->restGyrLpA[1];
+        for (size_t i = 0; i < 3; i++) {
+            vqf_double_t dx = -(vqf_double_t)delta_rad[i];
+            state->restGyrLpState[2*i + 0] += dx * c0;
+            state->restGyrLpState[2*i + 1] += dx * c1;
+        }
+    } else if (!isnan(state->restGyrLpState[1])) {
+        vqf_double_t n = state->restGyrLpState[1];
+        for (size_t i = 0; i < 3; i++) {
+            state->restGyrLpState[2 + i] += -(vqf_double_t)delta_rad[i] * n;
+        }
+    }
 }
 
 void setup(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs)

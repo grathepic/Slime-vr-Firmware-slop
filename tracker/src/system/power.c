@@ -22,6 +22,7 @@
 */
 #include "globals.h"
 #include "sensor/sensor.h"
+#include "sensor/fusion/vqf/vqf.h"
 #include "battery.h"
 #include "battery_tracker.h"
 #include "connection/connection.h"
@@ -77,10 +78,10 @@ static void sys_system_reboot(void);
 static int sys_power_state_request(enum power_state_request id);
 
 static void disable_DFU_thread(void);
-K_THREAD_DEFINE(disable_DFU_thread_id, 128, disable_DFU_thread, NULL, NULL, NULL, DISABLE_DFU_THREAD_PRIORITY, 0, 100); // disable DFU if the system is running correctly
+K_THREAD_DEFINE(disable_DFU_thread_id, 256, disable_DFU_thread, NULL, NULL, NULL, DISABLE_DFU_THREAD_PRIORITY, 0, 100); // disable DFU if the system is running correctly
 
 static void power_thread(void);
-K_THREAD_DEFINE(power_thread_id, 1024, power_thread, NULL, NULL, NULL, POWER_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(power_thread_id, 1536, power_thread, NULL, NULL, NULL, POWER_THREAD_PRIORITY, K_FP_REGS, 0);
 
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 
@@ -115,14 +116,15 @@ static void sys_disconnect_interface_pins(void)
 #if DT_SPI_DEV_HAS_CS_GPIOS(DT_NODELABEL(imu_spi))
 	uint32_t imu_cs_gpios = DT_SPI_DEV_CS_GPIOS_PIN(DT_NODELABEL(imu_spi));
 	LOG_INF("IMU CS GPIO pin: %u", imu_cs_gpios);
-	nrf_gpio_cfg_default(imu_cs_gpios);
-	LOG_INF("Disconnected IMU CS GPIO");
+	// Keep SPI CS pulled high (inactive) in System OFF so powered IMUs do not see floating CS
+	nrf_gpio_cfg(imu_cs_gpios, NRF_GPIO_PIN_DIR_INPUT, NRF_GPIO_PIN_INPUT_DISCONNECT, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_S0S1, NRF_GPIO_PIN_NOSENSE);
+	LOG_INF("Pulled up IMU CS GPIO");
 #endif
 #if DT_SPI_DEV_HAS_CS_GPIOS(DT_NODELABEL(mag_spi))
-	uint32_t mag_cs_gpios = DT_SPI_DEV_CS_GPIOS_PIN(DT_NODELABEL(mag_spi)));
+	uint32_t mag_cs_gpios = DT_SPI_DEV_CS_GPIOS_PIN(DT_NODELABEL(mag_spi));
 	LOG_INF("Magnetometer CS GPIO pin: %u", mag_cs_gpios);
-	nrf_gpio_cfg_default(mag_cs_gpios);
-	LOG_INF("Disconnected Magnetometer CS GPIO");
+	nrf_gpio_cfg(mag_cs_gpios, NRF_GPIO_PIN_DIR_INPUT, NRF_GPIO_PIN_INPUT_DISCONNECT, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_S0S1, NRF_GPIO_PIN_NOSENSE);
+	LOG_INF("Pulled up Magnetometer CS GPIO");
 #endif
 /*
 	TODO: for promicro, leaving ext_vcc on draws ~50uA, disconnect works, pulldown may be more reliable
@@ -188,6 +190,7 @@ static void configure_system_off(void)
 		LOG_WRN("Entering new power state while system error is raised");
 	clock_pre_shutdown();
 	main_imu_suspend();
+	vqf_flush_tcal();
 	sensor_shutdown();
 	set_led(SYS_LED_PATTERN_OFF_FORCE, SYS_LED_PRIORITY_HIGHEST);
 	float actual_clock_rate;
@@ -530,8 +533,8 @@ static void update_battery(int16_t battery_pptt)
 		hysteresis_pptt = average_pptt;
 
 	// 0% to battery tracker will reset it, as >1% to 0% is invalid change
-	// Instead, remap 1-100 to 0-100
-	current_battery_pptt = (hysteresis_pptt - 100) * 100 / 99;
+	// Instead, remap 1-100 to 0-100 (clamped >= 0 to prevent negative uint32 wrap)
+	current_battery_pptt = MAX(0, (hysteresis_pptt - 100) * 100 / 99);
 }
 
 // TODO: this thread is handling reading charging state, battery state, dock state, and setting status/led
@@ -615,15 +618,16 @@ static void power_thread(void)
 		// chg_ret = 0 and chg_temp_warn = true: out of temp range, charger is disabled or already has thermistor
 		LOG_DBG("Die: %.2f C, Sensor: %.2f C, sys: %d, sensor: %d, wrn: %d, plugged: %d, ret: %d", (double)die_temp, (double)sensor_temp, sys_ret, sensor_ret, chg_temp_warn, device_plugged, chg_ret);
 
-		int battery_mV;
+		int battery_mV = 0;
 		int16_t battery_pptt = read_batt_mV(&battery_mV);
-		if (battery_pptt < 0)
+		bool batt_read_ok = (battery_pptt >= 0);
+		if (!batt_read_ok)
 			LOG_ERR("Failed to read battery voltage: %d", battery_pptt);
-		if (samples < BATTERY_SAMPLES)
+		if (batt_read_ok && samples < BATTERY_SAMPLES)
 			samples++;
 
-		bool abnormal_reading = battery_mV < 100 || battery_mV > 6000;
-		bool battery_available = battery_mV > 1500 && !abnormal_reading; // Keep working without the battery connected, otherwise it is obviously too dead to boot system
+		bool abnormal_reading = !batt_read_ok || battery_mV < 100 || battery_mV > 6000;
+		bool battery_available = batt_read_ok && battery_mV > 1500 && !abnormal_reading; // Keep working without the battery connected, otherwise it is obviously too dead to boot system
 		bool battery_discharged = battery_available && (average_pptt >= 0 ? average_pptt : battery_pptt) == 0;
 		// Separate detection of vin
 		if (!plugged && battery_mV > 4300 && !abnormal_reading)
@@ -684,8 +688,9 @@ static void power_thread(void)
 			sys_request_system_off(true);
 		}
 
-		// will update average_pptt, and current_battery_pptt
-		update_battery(battery_pptt);
+		// will update average_pptt, and current_battery_pptt (only on valid ADC reads)
+		if (batt_read_ok)
+			update_battery(battery_pptt);
 
 		// use estimated remaining runtime or pptt for battery_low
 		uint64_t runtime = sys_get_battery_remaining_time_estimate();
@@ -714,7 +719,7 @@ static void power_thread(void)
 		else
 			set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CRITICAL);
 
-		if (chg_temp_warn && plugged) // don't need to warn if not plugged in
+		if (chg_temp_warn && device_plugged) // don't need to warn if not plugged in
 			set_led(SYS_LED_PATTERN_WARNING, SYS_LED_PRIORITY_CHARGER); // not critical
 		else if (charging)
 			set_led(SYS_LED_PATTERN_PULSE_PERSIST, SYS_LED_PRIORITY_CHARGER);

@@ -78,6 +78,7 @@ bool retained_validate(void)
 
 void retained_update(void)
 {
+	unsigned int key = irq_lock();
 	uint64_t now = k_uptime_ticks();
 
 	retained->uptime_sum += (now - retained->uptime_latest);
@@ -87,4 +88,5 @@ void retained_update(void)
 				  RETAINED_CRC_OFFSET);
 
 	retained->crc = sys_cpu_to_le32(crc);
+	irq_unlock(key);
 }

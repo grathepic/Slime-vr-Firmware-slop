@@ -15,6 +15,9 @@
 #include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/logging/log.h>
+#if __has_include(<ncs_version.h>)
+#include <ncs_version.h>
+#endif
 
 #if __has_include(<zephyr/dt-bindings/adc/nrf-saadc-v3.h>)
 #include <zephyr/dt-bindings/adc/nrf-saadc-v3.h>
@@ -132,10 +135,12 @@ static int divider_setup(void)
 	LOG_INF("ADC gain enum: %d, max voltage: %.2f mV",
 		battery_adc_gain, (double)(max_adc_voltage * 1000.0f));
 
+	// High-impedance dividers (e.g. Fuimini V2 5.6M/3.3M, R_thevenin ~2 MOhm) need 40 us SAADC acquisition time
+	uint16_t acq_us = (cfg->output_ohm >= 100000) ? 40 : (cfg->output_ohm != 0 ? 10 : 3);
 	*accp = (struct adc_channel_cfg){
 		.gain = battery_adc_gain,
 		.reference = ADC_REF_INTERNAL,
-		.acquisition_time = ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, cfg->output_ohm != 0 ? 10 : 3),
+		.acquisition_time = ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, acq_us),
 	};
 
 	// TODO: can this fine tuning be moved somehow to device tree? this is jank
@@ -202,8 +207,17 @@ int battery_sample(void)
 		struct divider_data *ddp = &divider_data;
 		const struct divider_config *dcp = &divider_config;
 		struct adc_sequence *sp = &ddp->adc_seq;
+		static int64_t last_cal_ms = 0;
+		int64_t now = k_uptime_get();
+		if (last_cal_ms != 0 && (now - last_cal_ms) >= 300000) {
+			// Periodically re-calibrate SAADC offset as die temperature warms up on body
+			sp->calibrate = true;
+		}
 
 		rc = adc_read(ddp->adc, sp);
+		if (sp->calibrate && rc == 0) {
+			last_cal_ms = now;
+		}
 		sp->calibrate = false;
 		if (rc == 0) {
 			int32_t val = ddp->raw;
@@ -292,7 +306,7 @@ int read_batt()
 	if (batt_mV < 0) {
 		LOG_DBG("Failed to read battery voltage: %d",
 		       batt_mV);
-		return rc;
+		return batt_mV;
 	}
 
 	return battery_level_pptt(batt_mV, levels);
@@ -314,7 +328,7 @@ int read_batt_mV(int *out)
 	if (batt_mV < 0) {
 		LOG_DBG("Failed to read battery voltage: %d",
 		       batt_mV);
-		return rc;
+		return batt_mV;
 	}
 
 	*out = batt_mV;

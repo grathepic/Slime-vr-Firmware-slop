@@ -160,7 +160,7 @@ int sensor_calibration_validate_6_side(float a_inv[][3], bool write)
 		diagonal[i] = a_inv[i + 1][i];
 	float magnitude = v_avg(diagonal);
 	float average[3] = {magnitude, magnitude, magnitude};
-	if (!v_epsilon(a_inv[0], zero, 0.5) || !v_epsilon(diagonal, average, magnitude * 0.1f)) // check accel is <0.5G and diagonals are within 10%
+	if (!v_epsilon(a_inv[0], zero, 0.5) || magnitude < 0.8f || magnitude > 1.2f || !v_epsilon(diagonal, average, magnitude * 0.1f)) // check accel is <0.5G, scale near 1.0, and diagonals within 10%
 	{
 		sensor_calibration_clear_6_side(a_inv, write);
 		LOG_WRN("Invalidated calibration");
@@ -206,7 +206,8 @@ void sensor_calibration_clear(float *a_bias, float *g_bias, bool write)
 		vqf_reset_tcal();
 	}
 
-	sensor_fusion_invalidate();
+	if (write || a_bias == accelBias || g_bias == gyroBias)
+		sensor_fusion_invalidate();
 }
 
 void sensor_calibration_clear_6_side(float a_inv[][3], bool write)
@@ -256,86 +257,101 @@ void sensor_request_calibration_mag(void)
 }
 
 static float aBuf[3] = {0};
-uint64_t accel_sample = 0;
-uint64_t accel_wait_sample = 0;
+static atomic_t accel_sample = ATOMIC_INIT(0);
+static atomic_t accel_waiting = ATOMIC_INIT(0);
 
 static void sensor_sample_accel(const float a[3])
 {
+	unsigned int key = irq_lock();
 	memcpy(aBuf, a, sizeof(aBuf));
-	accel_sample++;
-	if (accel_wait_sample)
+	irq_unlock(key);
+	atomic_inc(&accel_sample);
+	if (atomic_get(&accel_waiting))
 		k_usleep(1); // yield to waiting thread
 }
 
 static int sensor_wait_accel(float a[3], k_timeout_t timeout)
 {
 	int64_t sample_end_time = MAX(k_uptime_ticks() + timeout.ticks, timeout.ticks);
-	accel_wait_sample = accel_sample;
-	while (accel_sample <= accel_wait_sample && k_uptime_ticks() < sample_end_time)
+	atomic_val_t prev = atomic_get(&accel_sample);
+	atomic_set(&accel_waiting, 1);
+	while (atomic_get(&accel_sample) == prev && k_uptime_ticks() < sample_end_time)
 		k_usleep(1);
-	accel_wait_sample = 0;
-	if (k_uptime_ticks() >= sample_end_time)
+	atomic_set(&accel_waiting, 0);
+	if (atomic_get(&accel_sample) == prev)
 	{
 		LOG_ERR("Accelerometer wait timed out");
 		return -1;
 	}
+	unsigned int key = irq_lock();
 	memcpy(a, aBuf, sizeof(aBuf));
+	irq_unlock(key);
 	return 0;
 }
 
 static float gBuf[3] = {0};
-uint64_t gyro_sample = 0;
-uint64_t gyro_wait_sample = 0;
+static atomic_t gyro_sample = ATOMIC_INIT(0);
+static atomic_t gyro_waiting = ATOMIC_INIT(0);
 
 static void sensor_sample_gyro(const float g[3])
 {
+	unsigned int key = irq_lock();
 	memcpy(gBuf, g, sizeof(gBuf));
-	gyro_sample++;
-	if (gyro_wait_sample)
+	irq_unlock(key);
+	atomic_inc(&gyro_sample);
+	if (atomic_get(&gyro_waiting))
 		k_usleep(1); // yield to waiting thread
 }
 
 static int sensor_wait_gyro(float g[3], k_timeout_t timeout)
 {
 	int64_t sample_end_time = MAX(k_uptime_ticks() + timeout.ticks, timeout.ticks);
-	gyro_wait_sample = gyro_sample;
-	while (gyro_sample <= gyro_wait_sample && k_uptime_ticks() < sample_end_time)
+	atomic_val_t prev = atomic_get(&gyro_sample);
+	atomic_set(&gyro_waiting, 1);
+	while (atomic_get(&gyro_sample) == prev && k_uptime_ticks() < sample_end_time)
 		k_usleep(1);
-	gyro_wait_sample = 0;
-	if (k_uptime_ticks() >= sample_end_time)
+	atomic_set(&gyro_waiting, 0);
+	if (atomic_get(&gyro_sample) == prev)
 	{
 		LOG_ERR("Gyroscope wait timed out");
 		return -1;
 	}
+	unsigned int key = irq_lock();
 	memcpy(g, gBuf, sizeof(gBuf));
+	irq_unlock(key);
 	return 0;
 }
 
 static float mBuf[3] = {0};
-uint64_t mag_sample = 0;
-uint64_t mag_wait_sample = 0;
+static atomic_t mag_sample = ATOMIC_INIT(0);
+static atomic_t mag_waiting = ATOMIC_INIT(0);
 
 static void sensor_sample_mag(const float m[3])
 {
+	unsigned int key = irq_lock();
 	memcpy(mBuf, m, sizeof(mBuf));
-	mag_sample++;
-	if (mag_wait_sample)
+	irq_unlock(key);
+	atomic_inc(&mag_sample);
+	if (atomic_get(&mag_waiting))
 		k_usleep(1); // yield to waiting thread
 }
 
 static int sensor_wait_mag(float m[3], k_timeout_t timeout)
 {
 	int64_t sample_end_time = MAX(k_uptime_ticks() + timeout.ticks, timeout.ticks);
-	mag_wait_sample = mag_sample;
-	while (mag_sample <= mag_wait_sample && k_uptime_ticks() < sample_end_time)
+	atomic_val_t prev = atomic_get(&mag_sample);
+	atomic_set(&mag_waiting, 1);
+	while (atomic_get(&mag_sample) == prev && k_uptime_ticks() < sample_end_time)
 		k_usleep(1);
-	mag_wait_sample = 0;
-	if (k_uptime_ticks() >= sample_end_time)
+	atomic_set(&mag_waiting, 0);
+	if (atomic_get(&mag_sample) == prev)
 	{
 		LOG_ERR("Magnetometer wait timed out");
 		return -1;
 	}
+	unsigned int key = irq_lock();
 	memcpy(m, mBuf, sizeof(mBuf));
+	irq_unlock(key);
 	return 0;
 }
 
@@ -405,11 +421,11 @@ static void sensor_calibrate_imu()
 		LOG_INF("Applying calibration");
 		memcpy(accelBias, a_bias, sizeof(accelBias));
 		memcpy(gyroBias, g_bias, sizeof(gyroBias));
-		vqf_reanchor_tcal();
-		sensor_fusion_invalidate(); // only invalidate fusion if calibration was successful
 	}
 	sys_write(MAIN_ACCEL_BIAS_ID, retained->accelBias, accelBias, sizeof(accelBias));
 	sys_write(MAIN_GYRO_BIAS_ID, retained->gyroBias, gyroBias, sizeof(gyroBias));
+	vqf_reanchor_tcal();
+	sensor_fusion_invalidate(); // only invalidate fusion if calibration was successful
 
 	LOG_INF("Finished calibration");
 	set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_SENSOR);
@@ -585,8 +601,10 @@ static int isAccRest(float *acc, float *pre_acc, float threshold, int *t, int re
 // TODO: setup 6 sided calibration (bias and scale, and maybe gyro ZRO?), setup temp calibration (particulary for gyro ZRO)
 int sensor_offsetBias(float *dest1, float *dest2)
 {
-	float rawData[3], last_a[3];
+	float rawData[3], last_a[3], last_g[3];
 	if (sensor_wait_accel(last_a, K_MSEC(1000)))
+		return -2; // Timeout
+	if (sensor_wait_gyro(last_g, K_MSEC(1000)))
 		return -2; // Timeout
 	int64_t sampling_start_time = k_uptime_get();
 	int i = 0;
@@ -604,11 +622,16 @@ int sensor_offsetBias(float *dest1, float *dest2)
 		}
 		if (sensor_wait_gyro(rawData, K_MSEC(1000)))
 			return -2; // Timeout
+		// Also guard against smooth pure-yaw rotation on a flat table (invisible to accel)
+		if (!v_epsilon(rawData, last_g, 1.5f))
+			return -1; // Motion detected
 		dest2[0] += rawData[0];
 		dest2[1] += rawData[1];
 		dest2[2] += rawData[2];
 		i++;
 	}
+	if (i == 0)
+		return -2;
 	LOG_INF("Samples: %d", i);
 	if (!use_6_side)
 	{

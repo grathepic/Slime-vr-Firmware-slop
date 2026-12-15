@@ -77,16 +77,18 @@ int icm45_init(float clock_rate, float accel_time, float gyro_time, float *accel
 
 	// Enable hardware UI anti-aliasing LPFs to reject strap vibration & foot-stomp aliasing:
 	// - Gyro UI LPF: ODR/4 (~102 Hz @ 409.6 Hz ODR), preserving upper bits (e.g. gyro_ois_hpf1_byp)
-	// - Accel UI LPF: ODR/8 (~25.6 Hz @ 204.8 Hz ODR)
+	// - Accel UI LPF: ODR/4 (~51.2 Hz @ 204.8 Hz ODR, minimal group delay & fast LP recovery)
 	uint8_t sys1_172 = 0;
-	if (icm45_bank_read(ICM45686_IPREG_SYS1, ICM45686_IPREG_SYS1_REG_172, &sys1_172, 1) == 0) {
-		k_busy_wait(IREG_ACCESS_GAP_US);
+	int lpf_err = icm45_bank_read(ICM45686_IPREG_SYS1, ICM45686_IPREG_SYS1_REG_172, &sys1_172, 1);
+	err |= lpf_err;
+	if (lpf_err == 0) {
 		sys1_172 = (sys1_172 & ~0x07) | 0x01; // GYRO_UI_LPFBW_DIV_4
 		err |= icm45_bank_write_byte(ICM45686_IPREG_SYS1, ICM45686_IPREG_SYS1_REG_172, sys1_172);
-		k_busy_wait(IREG_ACCESS_GAP_US);
 	}
-	err |= icm45_bank_write_byte(ICM45686_IPREG_SYS2, ICM45686_IPREG_SYS2_REG_131, 0x02); // ACCEL_UI_LPFBW_DIV_8
-	k_busy_wait(IREG_ACCESS_GAP_US);
+	err |= icm45_bank_write_byte(ICM45686_IPREG_SYS2, ICM45686_IPREG_SYS2_REG_131, 0x01); // ACCEL_UI_LPFBW_DIV_4
+
+	// Wait remaining gyro startup settling time (DS-000577: 35 ms) before enabling FIFO stream
+	k_msleep(33);
 
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG0, 0x80 | 0b000111); // set FIFO stop-on-full mode, set FIFO depth to 2K bytes (see AN-000364)
 	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG3, 0x0F); // begin FIFO stream, hires, a+g
@@ -314,12 +316,12 @@ int icm45_bank_write(const uint8_t bank, const uint8_t reg, const uint8_t *buf, 
 	ireg_buf[1] = reg;
 	ireg_buf[2] = buf[0];
 	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 3);
-	k_usleep(4);
+	k_busy_wait(IREG_ACCESS_GAP_US);
 
 	for (uint32_t i = 1; i < num_bytes; i++)
 	{
 		err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_DATA, buf[i]);
-		k_usleep(4);
+		k_busy_wait(IREG_ACCESS_GAP_US);
 	}
 
 	return err;
@@ -343,12 +345,12 @@ int icm45_bank_read(const uint8_t bank, const uint8_t reg, uint8_t *buf, uint32_
 	ireg_buf[0] = bank;
 	ireg_buf[1] = reg;
 	err |= ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_ADDR_15_8, ireg_buf, 2);
-	k_usleep(4);
+	k_busy_wait(IREG_ACCESS_GAP_US);
 
 	for (uint32_t i = 0; i < num_bytes; i++)
 	{
 		err |= ssi_reg_read_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_IREG_DATA, &buf[i]);
-		k_usleep(4);
+		k_busy_wait(IREG_ACCESS_GAP_US);
 	}
 	return err;
 }
@@ -622,7 +624,7 @@ sensor_data_attrs_t icm45_data_process(uint16_t index, uint8_t *data, float a[3]
 		}
 	}
 
-	if (data[index] != 0x78) // ACCEL_EN, GYRO_EN, HIRES_EN, TMST_FIELD_EN
+	if ((data[index] & 0xFC) != 0x78) // ACCEL_EN, GYRO_EN, HIRES_EN, TMST_FIELD_EN (ignore ODR-change bits [1:0])
 		return DATA_INVALID; // Skip invalid header
 
 	sensor_data_attrs_t result = 0;

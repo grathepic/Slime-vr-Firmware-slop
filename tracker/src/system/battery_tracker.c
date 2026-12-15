@@ -289,13 +289,15 @@ void sys_update_battery_tracker(int16_t pptt, bool plugged)
 
 static int16_t last_pptt = -1;
 static int16_t last_calibrated_battery_pptt = -1;
+static uint64_t cached_remaining_time = 0;
 
 int16_t sys_get_calibrated_battery_pptt(int16_t pptt)
 {
-	if (pptt == last_pptt)
+	if (pptt == last_pptt && (valid_result & 32))
 		return last_calibrated_battery_pptt;
 	last_pptt = pptt;
 	last_calibrated_battery_pptt = apply_curve(pptt);
+	valid_result |= 32;
 	return last_calibrated_battery_pptt;
 }
 
@@ -345,7 +347,10 @@ uint64_t sys_get_battery_runtime_estimate(void)
 	}
 
 	if (valid_intervals == 0)
+	{
+		valid_result |= 1; // cache 0 so callers do not scan 19 NVS keys at 10 Hz
 		return 0; // no valid intervals
+	}
 
 	runtime += runtime * (20 - valid_intervals) / valid_intervals; // extrapolate missing intervals
 	LOG_DBG("Estimated runtime %llu us, %u%% coverage", k_ticks_to_us_floor64(runtime), valid_intervals * 100 / 20);
@@ -378,7 +383,10 @@ uint64_t sys_get_battery_runtime_min_estimate(void)
 	}
 
 	if (valid_intervals == 0)
+	{
+		valid_result |= 2;
 		return 0; // no valid intervals
+	}
 
 	runtime += runtime * (20 - valid_intervals) / valid_intervals; // extrapolate missing intervals
 	LOG_DBG("Estimated runtime min %llu us, %u%% coverage", k_ticks_to_us_floor64(runtime), valid_intervals * 100 / 20);
@@ -411,7 +419,10 @@ uint64_t sys_get_battery_runtime_max_estimate(void)
 	}
 
 	if (valid_intervals == 0)
+	{
+		valid_result |= 4;
 		return 0; // no valid intervals
+	}
 
 	runtime += runtime * (20 - valid_intervals) / valid_intervals; // extrapolate missing intervals
 	LOG_DBG("Estimated runtime max %llu us, %u%% coverage", k_ticks_to_us_floor64(runtime), valid_intervals * 100 / 20);
@@ -432,7 +443,14 @@ uint64_t sys_get_battery_remaining_time_estimate(void)
 
 	uint64_t runtime = sys_get_battery_runtime_estimate();
 	if (runtime == 0)
+	{
+		result = 0;
+		valid_result |= 8;
+		unsigned int key = irq_lock();
+		cached_remaining_time = 0;
+		irq_unlock(key);
 		return 0; // no valid runtime
+	}
 
 	int16_t pptt = sys_get_valid_battery_pptt();
 	if (pptt < 0)
@@ -445,7 +463,18 @@ uint64_t sys_get_battery_remaining_time_estimate(void)
 	result = runtime * pptt / 10000;
 
 	valid_result |= 8;
+	unsigned int key = irq_lock();
+	cached_remaining_time = result;
+	irq_unlock(key);
 	return result;
+}
+
+uint64_t sys_get_cached_battery_remaining_time(void)
+{
+	unsigned int key = irq_lock();
+	uint64_t val = cached_remaining_time;
+	irq_unlock(key);
+	return val;
 }
 
 // LSB is 1/20 cycles
@@ -504,7 +533,7 @@ int16_t sys_get_calibrated_battery_range_min_pptt(void)
 
 int16_t sys_get_calibrated_battery_range_max_pptt(void)
 {
-	for (uint8_t i = 17; i >= 0; i--)
+	for (int i = 17; i >= 0; i--)
 	{
 		if (retained->battery_pptt_curve[i] > 0)
 			return (i + 2) * 500;
@@ -534,8 +563,6 @@ uint64_t sys_get_last_cycle_runtime(void)
 {
 	struct battery_tracker tracker;
 	sys_read(BATT_STATS_LAST_RUN_ID, &tracker, sizeof(tracker));
-	if (tracker.last_battery_runtime < 0)
-		return 0;
 	return tracker.last_battery_runtime;
 }
 
@@ -558,11 +585,13 @@ void sys_reset_battery_tracker(void)
 		struct battery_tracker_interval interval = {0};
 		sys_write(BATT_STATS_INTERVAL_0 + i, NULL, &interval, sizeof(interval));
 	}
-	int16_t* curve = (int16_t*)k_malloc(sizeof(int16_t) * 18);
-	memset(curve, 0, sizeof(int16_t) * 18);
-	sys_write(BATT_STATS_CURVE_ID, retained->battery_pptt_curve, curve, sizeof(int16_t) * 18); // updates retained
-	k_free(curve);
+	int16_t curve[18] = {0};
+	sys_write(BATT_STATS_CURVE_ID, retained->battery_pptt_curve, curve, sizeof(curve)); // updates retained
 	valid_result = 0; // invalidate all
+	last_pptt = -1;
+	unsigned int key = irq_lock();
+	cached_remaining_time = 0;
+	irq_unlock(key);
 	reset_confirm = false;
 	LOG_INF("Battery tracker reset");
 }
