@@ -30,11 +30,11 @@ uint32_t last_dtr = 0;
 LOG_MODULE_REGISTER(usb, LOG_LEVEL_INF);
 
 static void usb_init_thread(void);
-K_THREAD_DEFINE(usb_init_thread_id, 512, usb_init_thread, NULL, NULL, NULL, USB_INIT_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(usb_init_thread_id, 256, usb_init_thread, NULL, NULL, NULL, USB_INIT_THREAD_PRIORITY, 0, 0);
 
 static void usb_ctrl_thread(void);
 static struct k_thread usb_ctrl_thread_id;
-static K_THREAD_STACK_DEFINE(usb_ctrl_thread_stack, 512);
+static K_THREAD_STACK_DEFINE(usb_ctrl_thread_stack, 256);
 
 #if NRF5_BOOTLOADER
 static const struct device *gpio_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));

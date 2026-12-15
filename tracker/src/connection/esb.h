@@ -130,7 +130,6 @@ void esb_set_tracker_state(enum esb_tracker_state state);
 // Returns true if the state was changed or false if the state remained from_state
 // when timeout was reached
 bool esb_wait_state_change(enum esb_tracker_state from_state, uint32_t timeout_ms);
-void esb_get_diag(uint32_t *out_tx_errors, uint8_t *out_sent, uint8_t *out_rx, uint8_t *out_fail);
 
 /*
  * Best channels and frequencies to use:

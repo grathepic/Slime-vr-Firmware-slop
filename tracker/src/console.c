@@ -5,11 +5,9 @@
 #include "sensor/calibration.h"
 #include "sensor/fusion/vqf/vqf.h"
 #include "connection/esb.h"
-#include "connection/tdma.h"
 #include "build_defines.h"
 #include "parse_args.h"
 #include "connection/pairing.h"
-#include <hal/nrf_clock.h>
 
 #if CONFIG_USB_DEVICE_STACK
 #define USB DT_NODELABEL(usbd)
@@ -184,14 +182,6 @@ static void print_connection(void)
 	printk(paired ? "Receiver address: %012llX\n" : "Receiver address: None\n", rx_addr);
 	printk("Channel frequency: %d\n", esb_get_frequency());
 	printk("Device status: %d, ESB state: %d\n", get_status(SYS_STATUS_ALL), esb_get_tracker_state());
-	uint32_t tx_err = 0;
-	uint8_t sent = 0, rx = 0, fail = 0;
-	esb_get_diag(&tx_err, &sent, &rx, &fail);
-	nrf_clock_lfclk_t lfsrc = NRF_CLOCK_LFCLK_RC;
-	nrf_clock_is_running(NRF_CLOCK, NRF_CLOCK_DOMAIN_LFCLK, &lfsrc);
-	const char *lf_name = (lfsrc == NRF_CLOCK_LFCLK_XTAL) ? "XTAL" : (lfsrc == NRF_CLOCK_LFCLK_SYNTH ? "SYNTH" : "RC");
-	printk("TDMA window: %u, offset: %d, tx_err: %u (s=%u r=%u f=%u), LFCLK: %s\n",
-		tdma_get_our_window(), tdma_get_timer_offset(), tx_err, sent, rx, fail, lf_name);
 }
 
 static void print_battery(void)

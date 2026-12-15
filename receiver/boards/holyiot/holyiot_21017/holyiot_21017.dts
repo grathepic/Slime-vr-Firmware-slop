@@ -43,9 +43,9 @@
 	nrf_radio_fem: skyFem {
         compatible = "skyworks,sky66112-11", "generic-fem-two-ctrl-pins";
         ctx-gpios = <&gpio0 24 GPIO_ACTIVE_HIGH>;
-        ctx-settle-time-us = <5>;
+        ctx-settle-time-us = <1>;
         crx-gpios = <&gpio0 22 GPIO_ACTIVE_HIGH>;
-        crx-settle-time-us = <5>;
+        crx-settle-time-us = <1>;
         tx-gain-db = <22>;
 		rx-gain-db = <12>;
     };

@@ -25,11 +25,11 @@
 
 // TODO Timer skew correction
 
-static volatile uint8_t our_window = 0;
-static volatile uint32_t last_slot = 0;
-static volatile int32_t timer_offset = 0;
+uint8_t our_window = 0;
+uint32_t last_slot = 0;
+int32_t timer_offset = 0;
 static const int32_t timer_offset_static = 0;
-static volatile uint32_t packet_sent_time = 0;
+uint32_t packet_sent_time = 0;
 
 LOG_MODULE_REGISTER(tdma, LOG_LEVEL_INF);
 
@@ -58,35 +58,14 @@ bool tdma_is_dongle_window(uint32_t slot) {
 }
 
 void tdma_set_our_window(uint8_t window) {
-    if (window < TDMA_MAX_TRACKERS) {
-        our_window = window;
-    }
-}
-
-uint8_t tdma_get_our_window(void) {
-    return our_window;
-}
-
-int32_t tdma_get_timer_offset(void) {
-    return timer_offset;
+    our_window = window;
 }
 
 void tdma_update_timer_offset(int32_t delta) {
-	if (delta == 0) {
-		return;
+	if(delta != 0) {
+		timer_offset = timer_offset + delta;
+		//LOG_INF("New timer offset %d & %d", timer_offset, timer_offset_static);
 	}
-	// Jump immediately on large desync (boot/wake/channel-switch); dampen small single-packet jitter
-	int32_t step;
-	if (delta > 8 || delta < -8) {
-		step = delta;
-	} else if (delta > 1) {
-		step = delta / 2;
-	} else if (delta < -1) {
-		step = delta / 2;
-	} else {
-		step = delta; // +/-1 tick nudge
-	}
-	timer_offset = timer_offset + step;
 }
 
 uint32_t tdma_ticks_till_our_window() {
@@ -98,9 +77,6 @@ uint32_t tdma_ticks_till_our_window() {
 	} else {
 		uint16_t row = tdma_get_row(current_slot);
 		target_slot = tdma_get_slot_from_window(row, our_window);
-		if (target_slot == current_slot && last_slot != current_slot && (timer & (TDMA_SLOT_SIZE - 1)) <= 14) {
-			return 0; // Already inside our open TX window (prevents 32767 wrap underflow!)
-		}
 		if (target_slot < current_slot ||
 		    (target_slot == current_slot && (last_slot == current_slot || (timer & (TDMA_SLOT_SIZE - 1)) > 14))) {
 			target_slot = tdma_get_slot_from_window(row + 1, our_window);

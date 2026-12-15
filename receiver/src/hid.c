@@ -28,35 +28,36 @@
 #include <zephyr/usb/usb_device.h>
 #include <zephyr/usb/class/usb_hid.h>
 
-static void send_report(struct k_work *work);
-static void read_report(struct k_work *work);
-static K_WORK_DEFINE(report_send, send_report);
-static K_WORK_DEFINE(report_read, read_report);
+static struct k_work report_send;
+static struct k_work report_read;
 
 struct report_t {
 	uint8_t length;
-	uint8_t pad[3];
 	uint8_t data[64];
 };
 
 struct k_msgq reports;
-K_MSGQ_DEFINE(reports, sizeof(struct report_t), 64, 4);
+K_MSGQ_DEFINE(reports, sizeof(struct report_t), 32, 1);
 
 static const struct device *hdev;
 static ATOMIC_DEFINE(hid_ep_in_busy, 1);
 static ATOMIC_DEFINE(hid_ep_out_busy, 1);
 
 #define HID_EP_BUSY_FLAG	0
-#define REPORT_PERIOD		K_MSEC(50) // idle registration keepalive timer (gated to ~100 ms); active data triggers report_send immediately
+#define REPORT_PERIOD		K_MSEC(1) // streaming reports // TODO: could it be shorter/reduce latency?
+#define POLL_PERIOD		K_MSEC(1) // streaming reports // TODO: could it be shorter/reduce latency?
 #define HID_EP_REPORT_COUNT 4
 
 uint8_t report_buffer[64];
-uint8_t ep_read_buffer[256];
+uint8_t ep_read_buffer[256]; // TODO: no struct // TODO: is possible to read >64 bytes, e.g. a delayed read?
 
 LOG_MODULE_REGISTER(hid_event, LOG_LEVEL_INF);
 
 static void report_event_handler(struct k_timer *dummy);
 static K_TIMER_DEFINE(event_timer, report_event_handler, NULL);
+
+static void report_read_handler(struct k_timer *dummy);
+static K_TIMER_DEFINE(read_timer, report_read_handler, NULL);
 
 static const uint8_t hid_report_desc[] = {
 	HID_USAGE_PAGE(HID_USAGE_GEN_DESKTOP),
@@ -92,8 +93,8 @@ static void send_report(struct k_work *work)
 
 	bool have_reports = k_msgq_num_used_get(&reports) > 0;
 
-	if (!have_reports && k_uptime_get() - last_registration_sent < 95) {
-		return; // send registrations at ~10 Hz (never slip to 200 ms on 32768 Hz tick rounding)
+	if (!have_reports && k_uptime_get() - 100 < last_registration_sent) {
+		return; // send registrations only every 100ms
 	}
 
 	if (!atomic_test_and_set_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {
@@ -117,13 +118,15 @@ static void send_report(struct k_work *work)
 				break;
 			}
 		}
-		// Pad remaining report slots with device addr (snapshot stored_trackers to prevent infinite loop on esb_clear)
-		uint8_t num_trackers = stored_trackers;
-		while(num_trackers > 0 && sizeof(report_buffer) - buffer_index >= 16) {
-			sent_device_addr %= num_trackers;
-			packet_device_addr(&report_buffer[buffer_index], sent_device_addr);
-			sent_device_addr = (sent_device_addr + 1) % num_trackers;
-			buffer_index += 16;
+		// Pad remaining report slots with device addr
+		// TODO : Not necessarry on Protocol 3
+		// TODO : Pad with RSSI packets
+		while(sizeof(report_buffer) - buffer_index >= 16) {
+			if (stored_trackers > 0) {
+				packet_device_addr(&report_buffer[buffer_index], sent_device_addr);
+				sent_device_addr = (sent_device_addr + 1) % stored_trackers;
+				buffer_index += 16;
+			}
 		}
 
 		ret = hid_int_ep_write(hdev, report_buffer, sizeof(report_buffer), &wrote);
@@ -141,12 +144,13 @@ static void send_report(struct k_work *work)
 
 void hid_report_received(uint8_t * report_buffer, int length) {
 
-	for (int offset = 0; offset + 16 <= length; offset += 16)
+	for (int offset = 0; offset < length; offset += 16)
 	{
 		uint8_t *packet = report_buffer + offset;
 		uint8_t packet_id = packet[1];
 		if(packet_id == 0)
 			continue;
+		// TODO Lengths???
 		// Message is for tracker
 		if ((packet_id >= 1) && (packet_id <= 200))
 		{
@@ -169,12 +173,13 @@ static void read_report(struct k_work *work)
 		ret = hid_int_ep_read(hdev, (uint8_t *)ep_read_buffer, sizeof(ep_read_buffer), &read);
 
 		if (ret != 0) {
-			atomic_clear_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG);
 			LOG_ERR("hid_int_ep_read: %d", ret);
 		} else {
-			LOG_DBG("hid_int_ep_read: %d", read);
+			LOG_INF("hid_int_ep_read: %d", read);
 			hid_report_received(ep_read_buffer, read);
 		}
+	} else { // busy with what
+		//LOG_DBG("HID OUT endpoint busy");
 	}
 }
 
@@ -200,23 +205,30 @@ static void int_out_ready_cb(const struct device *dev)
 	if (!atomic_test_and_clear_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG)) {
 		LOG_WRN("OUT endpoint callback without preceding buffer write");
 	}
-	if (usb_enabled) {
-		k_work_submit(&report_read);
-	}
+	// TODO: can probably immediately read report from here
 }
 
+/*
+ * On Idle callback is available here as an example even if actual use is
+ * very limited. In contrast to report_event_handler(),
+ * report value is not incremented here.
+ */
 static void on_idle_cb(const struct device *dev, uint16_t report_id)
 {
 	LOG_DBG("On idle callback");
-	if (usb_enabled) {
-		k_work_submit(&report_send);
-	}
+	k_work_submit(&report_send);
 }
 
 static void report_event_handler(struct k_timer *dummy)
 {
 	if (usb_enabled)
 		k_work_submit(&report_send);
+}
+
+static void report_read_handler(struct k_timer *dummy)
+{
+	if (usb_enabled)
+		k_work_submit(&report_read);
 }
 
 static void protocol_cb(const struct device *dev, uint8_t protocol)
@@ -249,6 +261,7 @@ static int composite_pre_init()
 	k_timer_start(&event_timer, REPORT_PERIOD, REPORT_PERIOD);
 
 	atomic_set_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG);
+	k_timer_start(&read_timer, POLL_PERIOD, POLL_PERIOD);
 
 	if (usb_hid_set_proto_code(hdev, HID_BOOT_IFACE_CODE_NONE)) {
 		LOG_WRN("Failed to set Protocol Code");
@@ -261,29 +274,16 @@ SYS_INIT(composite_pre_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DEVICE);
 
 void hid_init(void)
 {
+	k_work_init(&report_send, send_report);
+	k_work_init(&report_read, read_report);
 	usb_enabled = true;
-	if (!atomic_test_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG)) {
-		k_work_submit(&report_read);
-	}
 }
 
 void hid_write_packet_n(uint8_t *data, size_t size)
 {
-	if (size == 0 || size > sizeof(((struct report_t *)0)->data)) {
-		return;
-	}
 	struct report_t report;
-	report.length = (uint8_t)size;
+	report.length = size;
 	memcpy(&report.data, data, size);
 
-	if (k_msgq_put(&reports, &report, K_NO_WAIT) != 0) {
-		// Drop oldest stale packet so newest tracking pose is never lost on host USB hiccups
-		struct report_t discard;
-		k_msgq_get(&reports, &discard, K_NO_WAIT);
-		k_msgq_put(&reports, &report, K_NO_WAIT);
-	}
-	// Trigger HID IN transfer immediately when idle (eliminates 141 ms beat-frequency latency jitter!)
-	if (usb_enabled && !atomic_test_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {
-		k_work_submit(&report_send);
-	}
+	k_msgq_put(&reports, &report, K_NO_WAIT);
 }

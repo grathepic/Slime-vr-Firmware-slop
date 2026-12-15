@@ -5,25 +5,6 @@
 #include "esb.h"
 #include "nettests.h"
 #include <zephyr/drivers/clock_control/nrf_clock_control.h>
-#include <zephyr/drivers/gpio.h>
-
-#if DT_NODE_HAS_PROP(DT_NODELABEL(nrf_radio_fem), crx_gpios)
-static const struct gpio_dt_spec fem_crx = GPIO_DT_SPEC_GET(DT_NODELABEL(nrf_radio_fem), crx_gpios);
-#endif
-
-void ed_fem_lna_enable(bool enable)
-{
-#if DT_NODE_HAS_PROP(DT_NODELABEL(nrf_radio_fem), crx_gpios)
-	if (gpio_is_ready_dt(&fem_crx)) {
-		gpio_pin_configure_dt(&fem_crx, enable ? GPIO_OUTPUT_ACTIVE : GPIO_OUTPUT_INACTIVE);
-		if (enable) {
-			k_busy_wait(10);
-		}
-	}
-#else
-	ARG_UNUSED(enable);
-#endif
-}
 
 LOG_MODULE_REGISTER(rssi, LOG_LEVEL_INF);
 
@@ -50,12 +31,13 @@ uint8_t rssi_scan_channel(uint8_t channel_number) {
 }
 
 void ed_configure_radio() {
-	NRF_RADIO->POWER  = 1;
 	NRF_RADIO->MODE = RADIO_MODE_MODE_Ieee802154_250Kbit;
-	NRF_RADIO->SHORTS = 0;
-	NRF_RADIO->EVENTS_READY = 0;
-	NRF_RADIO->EVENTS_EDEND = 0;
-	NRF_RADIO->EVENTS_DISABLED = 0;
+	NRF_RADIO->POWER  = 1;
+	NRF_RADIO->SHORTS = RADIO_SHORTS_READY_START_Msk | RADIO_SHORTS_END_DISABLE_Msk;
+	NVIC_EnableIRQ(RADIO_IRQn);
+
+	NRF_CLOCK->TASKS_HFCLKSTART = 1;
+	while (NRF_CLOCK->EVENTS_HFCLKSTARTED == 0);
 }
 
 void sweep_configure_radio(void) {
@@ -82,17 +64,14 @@ uint8_t rssi_scan_channel_repeat(uint8_t channel_number)
 	return max;
 }
 
-uint8_t ed_scan_channel_fast(uint8_t channel_number, uint32_t ed_cnt)
+uint8_t ed_scan_channel_repeat(uint8_t channel_number)
 {
 	const uint8_t ED_RSSISCALE = 4;
 	uint8_t sample;
 
-	NRF_RADIO->EVENTS_READY = 0;
-	NRF_RADIO->EVENTS_EDEND = 0;
-	NRF_RADIO->EVENTS_DISABLED = 0;
-	NRF_RADIO->FREQUENCY = channel_number;
-	NRF_RADIO->EDCNT = ed_cnt;
+	NRF_RADIO->FREQUENCY  = channel_number;
 	NRF_RADIO->TASKS_RXEN = 1;
+	NRF_RADIO->EDCNT = scan_repeat_times - 1;
 
 	WAIT_AND_RESET(NRF_RADIO->EVENTS_READY);
 	NRF_RADIO->TASKS_EDSTART = 1;
@@ -104,11 +83,6 @@ uint8_t ed_scan_channel_fast(uint8_t channel_number, uint32_t ed_cnt)
 	WAIT_AND_RESET(NRF_RADIO->EVENTS_DISABLED);
 
 	return sample;
-}
-
-uint8_t ed_scan_channel_repeat(uint8_t channel_number)
-{
-	return ed_scan_channel_fast(channel_number, scan_repeat_times - 1);
 }
 
 struct ch_scan_result {

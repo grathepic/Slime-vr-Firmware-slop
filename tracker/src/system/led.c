@@ -338,8 +338,6 @@ void set_led(enum sys_led_pattern led_pattern, int priority)
 	LOG_DBG("set_led: current_led_pattern %d, current_priority %d", current_led_pattern, current_priority);
 	LOG_DBG("set_led: pattern %d, priority %d", led_pattern, priority);
 #if LED_EXISTS || LED_STRIP_EXISTS
-	if (priority < 0 || priority >= SYS_LED_PATTERN_DEPTH)
-		return;
 	if (led_pattern <= SYS_LED_PATTERN_OFF && k_current_get() == led_thread_id)
 		led_patterns[current_priority] = led_pattern;
 	else
@@ -395,7 +393,9 @@ void led_override(enum user_led_pattern pattern, uint8_t r, uint8_t g, uint8_t b
 		override_b = b;
 		override_brightness = brightness;
 		override_timeout = timeout > UINT16_MAX ? UINT16_MAX : timeout;
-		// Defer led_resume() to led_thread so led_override() is safe to call from ESB ISR
+		if (current_led_pattern <= SYS_LED_PATTERN_OFF) {
+			led_resume();
+		}
 		k_thread_resume(led_thread_id);
 		k_wakeup(led_thread_id);
 	}
@@ -411,7 +411,6 @@ static void led_thread(void)
 	while (1)
 	{
 		if (override_timeout > 0) {
-			led_resume();
 			set_colors_from_override();
 			uint16_t sleep_for = override_timeout;
 			override_timeout = 0;
@@ -513,18 +512,8 @@ static void led_thread(void)
 			break;
 		case SYS_LED_PATTERN_ACTIVE_PERSIST: // off duration first because the device may turn on multiple times rapidly and waste battery power
 			led_pattern_state = (led_pattern_state + 1) % 2;
-			if (led_pattern_state)
-			{
-				led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 0);
-				led_suspend(); // power down PWM & V2 3.3V LED LDO during 9.7 s OFF phase
-				k_msleep(9700);
-			}
-			else
-			{
-				led_resume();
-				led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 10000);
-				k_msleep(300);
-			}
+			led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, !led_pattern_state * 10000);
+			k_msleep(led_pattern_state ? 9700 : 300);
 			break;
 
 		case SYS_LED_PATTERN_ERROR_A: // TODO: should this use 20% duty cycle?

@@ -41,7 +41,6 @@ void connection_update_button(int button);
 
 void connection_set_shutdown(void);
 
-bool connection_has_pending_data(void);
 bool connection_process(void);
 
 void connection_packet_received(uint8_t * data, uint8_t length);

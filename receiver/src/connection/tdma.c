@@ -47,8 +47,6 @@ uint32_t tdma_get_slot(uint32_t timer) {
 }
 
 uint8_t tdma_get_window(uint32_t slot) {
-    if (tdma_is_dongle_window(slot))
-        return TDMA_WRONG_WINDOW;
     return (slot - TDMA_DONGLE_SLOTS) % MAX_TRACKERS;
 }
 
@@ -73,6 +71,7 @@ uint8_t tdma_get_or_allocate_tracker_window(uint8_t tracker_id) {
                 window = i;
                 tdma_windows[i] = tracker_id;
                 tdma_tracker_to_window[tracker_id] = window;
+                LOG_INF("Allocated window %d for tracker id %d", window, tracker_id);
                 break;
             }
         }
