@@ -33,6 +33,9 @@ CONFIG_SENSOR_GYRO_FS=2000
 # Keep 6 ms low-latency polling through brief VRChat pauses (effective ~3.5 s total with VQF restMinT=2 s)
 CONFIG_SENSOR_LP_TIMEOUT=1500
 
+# Match stock b30-beta-v1.uf2 (6-hour active shutdown timeout, no 5-15 s WOM sleep)
+CONFIG_USE_IMU_WAKE_UP=n
+
 # Generate for Adafruit UF2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y
 CONFIG_FLASH_LOAD_OFFSET=0x1000

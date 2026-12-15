@@ -34,9 +34,9 @@ CONFIG_SENSOR_GYRO_FS=2000
 # Keep 6 ms low-latency polling through brief VRChat pauses (effective ~3.5 s total with VQF restMinT=2 s)
 CONFIG_SENSOR_LP_TIMEOUT=1500
 
-# Enable hardware INT1 (P0.30) for DRDY FIFO threshold interrupts + Wake-on-Motion sleep
-CONFIG_USE_IMU_WAKE_UP=y
-CONFIG_USE_IMU_TIMEOUT=y
+# Keep hardware INT1 (P0.30) for DRDY FIFO interrupts, but disable 5-15 s WOM deep sleep
+# so Fuimini V2 matches stock v2-b30.uf2 (stays awake with 6-hour active shutdown timeout)
+CONFIG_USE_IMU_WAKE_UP=n
 
 # Fuimini V2 uses P0.00 (XL1) as LED 3.3V LDO enable (no LFCLK XTAL populated).
 # Synthesize LFCLK from the 32 MHz HFXO crystal for accurate TDMA timing.
