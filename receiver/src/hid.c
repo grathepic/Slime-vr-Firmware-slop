@@ -47,7 +47,7 @@ static ATOMIC_DEFINE(hid_ep_in_busy, 1);
 static ATOMIC_DEFINE(hid_ep_out_busy, 1);
 
 #define HID_EP_BUSY_FLAG	0
-#define REPORT_PERIOD		K_MSEC(100) // idle registration keepalive only; active data triggers report_send immediately
+#define REPORT_PERIOD		K_MSEC(50) // idle registration keepalive timer (gated to ~100 ms); active data triggers report_send immediately
 #define HID_EP_REPORT_COUNT 4
 
 uint8_t report_buffer[64];
@@ -92,8 +92,8 @@ static void send_report(struct k_work *work)
 
 	bool have_reports = k_msgq_num_used_get(&reports) > 0;
 
-	if (!have_reports && k_uptime_get() - 100 < last_registration_sent) {
-		return; // send registrations only every 100ms
+	if (!have_reports && k_uptime_get() - last_registration_sent < 95) {
+		return; // send registrations at ~10 Hz (never slip to 200 ms on 32768 Hz tick rounding)
 	}
 
 	if (!atomic_test_and_set_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {

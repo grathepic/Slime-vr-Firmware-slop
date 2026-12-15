@@ -48,10 +48,11 @@ static uint8_t packet_sequence = 0;
 static bool allow_packet_bundling = false; // Can only be used with new server and dongle
 static volatile bool motion_acked = false;
 static enum esb_protocol_version server_protocol = P_VERSION_LEGACY;
-static int64_t last_info_time = 0;
-static int64_t last_info2_time = 0;
-static int64_t last_status_time = 0;
-static int64_t last_status2_time = 0;
+static int64_t last_device_info_time = -10000;
+static int64_t last_info_time = -10000;
+static int64_t last_info2_time = -10000;
+static int64_t last_status_time = -10000;
+static int64_t last_status2_time = -10000;
 
 LOG_MODULE_REGISTER(connection, LOG_LEVEL_INF);
 
@@ -71,7 +72,10 @@ uint8_t connection_get_id(void)
 void connection_set_id(uint8_t id)
 {
 	tracker_id = id;
-	last_info_time = 0; // send initial battery/temp promptly on (re)connect
+	// Force immediate packet_0 (sensor registration) and packet_3 (status) on boot/reconnect
+	last_device_info_time = -10000;
+	last_info_time = -10000;
+	last_status_time = -10000;
 }
 
 void connection_update_sensor_ids(int imu, int mag)
@@ -173,7 +177,8 @@ void connection_update_battery(bool battery_available, bool plugged, bool charge
 	{
 		last_plugged = plugged;
 		last_charged = charged;
-		last_info_time = 0; // push charging state transition to server immediately
+		last_device_info_time = -10000; // push charging state transition to server immediately
+		last_info_time = -10000;
 	}
 	irq_unlock(key);
 }
@@ -423,7 +428,7 @@ bool connection_write_packet_6() // button and sleep time
 	uint64_t rem = sys_get_cached_battery_remaining_time();
 	if (rem > 0 && k_ticks_to_ms_floor64(rem) < 60000 && tout == UINT16_MAX)
 		tout = UINT16_MAX - 1;
-	sys_put_le16(tout, &data[3]);
+	sys_put_be16(tout, &data[3]); // SlimeVR Server (v0.22 & beta rewrite) decodes packet 6/7 timeout as big-endian
 	data[15] = 0; // rssi (supplied by receiver)
 	if (cur_btn && k_uptime_get() > cur_btn_time + 1000) // attempt to send button press for 1000 ms
 	{
@@ -462,7 +467,7 @@ bool connection_write_packet_7() // reduced precision quat and accel with button
 	uint64_t rem = sys_get_cached_battery_remaining_time();
 	if (rem > 0 && k_ticks_to_ms_floor64(rem) < 60000 && tout == UINT16_MAX)
 		tout = UINT16_MAX - 1;
-	sys_put_le16(tout, &data[3]);
+	sys_put_be16(tout, &data[3]); // SlimeVR Server (v0.22 & beta rewrite) decodes packet 6/7 timeout as big-endian
 	float v[3] = {0};
 	q_fem(q, v); // exponential map
 	for (int i = 0; i < 3; i++)
@@ -582,7 +587,7 @@ bool connection_has_pending_data(void)
 		return true;
 	if (now - last_status_time > 1000)
 		return true;
-	if (now - last_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
+	if (now - last_device_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
 		return true;
 	if (now - last_info2_time > (has_btn ? 100 : 1000))
 		return true;
@@ -618,28 +623,19 @@ bool connection_process(void)
 	if(packet_written) {
 		// Nothing
 	}
+	// Guarantee packet_0 (device info / sensor registration) immediately on boot/reconnect and every 2 s
+	// even during continuous motion (never substituted with packet_2, which cannot register a tracker in SlimeVR Server)
+	else if (now - last_device_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 2000 : 5000))
+	{
+		last_device_info_time = now;
+		last_info_time = now;
+		connection_write_packet_0();
+	}
 	// Didn't send status in 2 seconds, prioritize it
 	else if (now - last_status_time > 2000)
 	{
 		last_status_time = now;
 		connection_write_packet_3();
-	}
-	// Guarantee battery/temp telemetry every 5 s even during continuous slow precise-quat VR motion
-	else if (now - last_info_time > 5000)
-	{
-		last_info_time = now;
-		if (has_quat && !precise)
-		{
-			key = irq_lock();
-			quat_update_time = 0;
-			irq_unlock(key);
-			last_quat_time = now;
-			connection_write_packet_2();
-		}
-		else
-		{
-			connection_write_packet_0();
-		}
 	}
 	// Send button press promptly regardless of send_precise_quat
 	else if (has_btn && now - last_info2_time > 100)
@@ -707,8 +703,9 @@ bool connection_process(void)
 		last_status_time = now;
 		connection_write_packet_3();
 	}
-	else if (now - last_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
+	else if (now - last_device_info_time > (server_protocol < P_VERSION_TRANSITIONAL ? 500 : 2000))
 	{
+		last_device_info_time = now;
 		last_info_time = now;
 		connection_write_packet_0();
 	}
