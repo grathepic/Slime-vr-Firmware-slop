@@ -650,7 +650,10 @@ static void console_thread(void)
 		}
 		else if (strcmp(argv[0], command_calibrate) == 0)
 		{
-			sensor_request_calibration();
+			if (argc >= 2 && strcmp(argv[1], "gyro") == 0)
+				sensor_request_calibration_gyro();
+			else
+				sensor_request_calibration();
 		}
 		else if (strcmp(argv[0], command_6_side) == 0)
 		{

@@ -28,6 +28,7 @@
 #include "hid.h"
 #include "system/battery_tracker.h"
 #include "system/clocks.h"
+#include "sensor/calibration.h"
 
 #include <math.h>
 #include <zephyr/kernel.h>
@@ -555,7 +556,7 @@ void connection_packet_received(uint8_t * data, uint8_t length) {
 	if (length < 3) {
 		return;
 	}
-	if(tracker_id != data[2]) {
+	if(tracker_id != data[2] && data[2] != 255) {
 		LOG_WRN("Received packet for wrong tracker id: %d != %d", data[2], tracker_id);
 		return;
 	}
@@ -566,6 +567,10 @@ void connection_packet_received(uint8_t * data, uint8_t length) {
 		break;
 		case ESB_PACKET_HELLO:
 			connection_hello(data, length);
+		break;
+		case ESB_PACKET_CALIBRATE_GYRO:
+			LOG_INF("Remote gyro-only ZRO calibration requested");
+			sensor_request_calibration_gyro();
 		break;
 	}
 }

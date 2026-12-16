@@ -54,6 +54,7 @@ void connection_motion_ack(uint8_t packet_sequence);
 
 #define ESB_PACKET_HELLO 50
 #define ESB_PACKET_LED_CONTROL 52
+#define ESB_PACKET_CALIBRATE_GYRO 53
 
 struct packet_t {
 	uint8_t length;

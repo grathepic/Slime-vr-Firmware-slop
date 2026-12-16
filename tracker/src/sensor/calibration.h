@@ -42,6 +42,7 @@ void sensor_calibration_clear_6_side(float a_inv[][3], bool write);
 void sensor_calibration_clear_mag(float m_inv[][3], bool write); // "request" mag cal
 
 void sensor_request_calibration(void);
+void sensor_request_calibration_gyro(void);
 void sensor_request_calibration_6_side(void);
 void sensor_request_calibration_mag(void);
 

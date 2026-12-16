@@ -53,6 +53,8 @@
 #define ESB_PACKET_CONTROL_PING 236
 #define ESB_PACKET_CONTROL_PONG 237
 
+#define ESB_PACKET_CALIBRATE_GYRO 53
+
 #define ESB_PACKET_CONTROL_TEST 250
 
 #define ESB_DONGLE_FLAG_ACCEPTS_NEW_TRACKERS 0x1
@@ -118,6 +120,7 @@ int esb_get_frequency(void);
 uint8_t esb_add_pair(uint64_t addr);
 void esb_clear(void);
 void esb_ping(uint64_t receiver_addr, uint8_t channel);
+int esb_calibrate_trackers(int target_id);
 void esb_tracker_message(uint8_t * data, int length);
 void esb_packet_stat(uint8_t tracker_id, uint8_t packet_number, uint8_t packet_id, bool window_hit);
 void esb_set_state(enum esb_dongle_state state);

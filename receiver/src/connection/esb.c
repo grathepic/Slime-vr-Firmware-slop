@@ -26,6 +26,7 @@
 #include "tdma.h"
 #include <zephyr/drivers/clock_control/nrf_clock_control.h>
 #include <zephyr/sys/crc.h>
+#include <zephyr/sys/printk.h>
 #include "rssi.h"
 #include "messages.h"
 #include "esb.h"
@@ -75,6 +76,7 @@ uint64_t stored_tracker_addr[MAX_TRACKERS] = {0};
 struct k_msgq tracker_queues[MAX_TRACKERS];
 static char __aligned(4) queue_buffers[MAX_TRACKERS][ESB_TRACKER_QUEUE_SIZE * sizeof(tracker_packet_t)];
 uint8_t last_rssi[MAX_TRACKERS] = {0};
+static volatile uint32_t tracker_last_seen_ms[MAX_TRACKERS] = {0};
 
 struct con_stat {
 	uint8_t packets_received;
@@ -237,6 +239,8 @@ void ack_handler(uint8_t *pdu_data, uint8_t data_length, uint32_t pipe_id, struc
 		}
 		uint32_t current_slot = tdma_get_slot(tdma_timer);
 		uint8_t current_window = tdma_get_window(current_slot);
+		uint32_t seen_ms = k_uptime_get_32();
+		tracker_last_seen_ms[tracker_id] = seen_ms ? seen_ms : 1;
 		bool window_hit = !tdma_is_dongle_window(current_slot) && (current_window == tracker_window);
 		bool sending_data = false;
 		if(window_hit) {
@@ -461,6 +465,81 @@ void esb_ping(uint64_t receiver_addr, uint8_t channel) {
 	ping_request.channel = channel;
 	ping_request.return_state = esb_get_state();
 	esb_set_state(SEND_PING);
+}
+
+int esb_calibrate_trackers(int target_id) {
+	if (esb_get_state() != ACTIVE) {
+		printk("Receiver is not active yet, try again in a moment.\n");
+		return 0;
+	}
+
+	uint32_t now = k_uptime_get_32();
+	bool queued[MAX_TRACKERS] = {false};
+	int queued_count = 0;
+
+	int start_id = (target_id < 0) ? 0 : target_id;
+	int end_id = (target_id < 0) ? (MAX_TRACKERS - 1) : target_id;
+	if (start_id < 0 || end_id >= MAX_TRACKERS) {
+		printk("Invalid tracker ID (valid range: 0..%d)\n", MAX_TRACKERS - 1);
+		return 0;
+	}
+
+	for (int i = start_id; i <= end_id; ++i) {
+		uint32_t last_seen = tracker_last_seen_ms[i];
+		if (tdma_get_tracker_window(i) == TDMA_WRONG_WINDOW || last_seen == 0 || (now - last_seen) > 5000) {
+			continue;
+		}
+		tracker_packet_t msg = {0};
+		msg.length = 3;
+		msg.data[0] = 0;
+		msg.data[1] = ESB_PACKET_CALIBRATE_GYRO;
+		msg.data[2] = (uint8_t)i;
+		if (k_msgq_put(&tracker_queues[i], &msg, K_NO_WAIT) == 0) {
+			queued[i] = true;
+			queued_count++;
+		}
+	}
+
+	if (queued_count == 0) {
+		printk("No active trackers found (make sure trackers are powered on in the rack).\n");
+		return 0;
+	}
+
+	// Wait up to 1.5 s for active/low-power trackers to pick up the ACK command
+	uint32_t wait_start = k_uptime_get_32();
+	while ((k_uptime_get_32() - wait_start) < 1500) {
+		bool any_pending = false;
+		for (int i = start_id; i <= end_id; ++i) {
+			if (queued[i] && k_msgq_num_used_get(&tracker_queues[i]) > 0) {
+				any_pending = true;
+				break;
+			}
+		}
+		if (!any_pending) {
+			break;
+		}
+		k_msleep(25);
+	}
+
+	int delivered = 0;
+	printk("Gyro-only ZRO calibration delivered to:");
+	for (int i = start_id; i <= end_id; ++i) {
+		if (!queued[i]) {
+			continue;
+		}
+		if (k_msgq_num_used_get(&tracker_queues[i]) == 0) {
+			printk(" #%d", i);
+			delivered++;
+		} else {
+			// Purge undelivered command so a powered-off tracker never calibrates later
+			k_msgq_purge(&tracker_queues[i]);
+		}
+	}
+	if (delivered == 0) {
+		printk(" none");
+	}
+	printk(" (%d/%d active). Keep rack still for ~4 seconds!\n", delivered, queued_count);
+	return delivered;
 }
 
 int clocks_start(void) {

@@ -67,6 +67,7 @@ static void sensor_sample_mag(const float m[3]);
 static int sensor_wait_mag(float m[3], k_timeout_t timeout);
 
 static void sensor_calibrate_imu(void);
+static void sensor_calibrate_gyro(void);
 static void sensor_calibrate_6_side(void);
 static int sensor_calibrate_mag(void);
 
@@ -78,6 +79,7 @@ static int isAccRest(float *, float *, float, int *, int);
 
 // calibration logic
 static int sensor_offsetBias(float *dest1, float *dest2);
+static int sensor_offsetBias_ex(float *dest1, float *dest2, bool gyro_only);
 static int sensor_6_sideBias(float a_inv[][3]);
 static void sensor_sample_mag_magneto_sample(const float a[3], const float m[3]);
 
@@ -239,6 +241,12 @@ void sensor_calibration_clear_mag(float m_inv[][3], bool write)
 void sensor_request_calibration(void)
 {
 	if (sensor_calibration_request(1) == 0)
+		k_thread_resume(calibration_thread_id);
+}
+
+void sensor_request_calibration_gyro(void)
+{
+	if (sensor_calibration_request(4) == 0)
 		k_thread_resume(calibration_thread_id);
 }
 
@@ -431,6 +439,54 @@ static void sensor_calibrate_imu()
 	set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_SENSOR);
 }
 
+static void sensor_calibrate_gyro(void)
+{
+	float g_bias[3] = {0};
+	LOG_INF("Calibrating gyroscope zero rate offset (gyro-only)");
+	LOG_INF("Keep device stationary (any angle)");
+
+	set_led(SYS_LED_PATTERN_LONG, SYS_LED_PRIORITY_SENSOR);
+	if (!wait_for_motion(false, 6)) // Wait for tracker to settle, timeout 3s
+	{
+		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
+		return; // Timeout, calibration failed
+	}
+
+	set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_SENSOR);
+	k_msleep(500); // Delay before beginning acquisition
+
+	LOG_INF("Reading gyro data");
+	int err = sensor_offsetBias_ex(NULL, g_bias, true);
+	if (err) // This takes about 3s
+	{
+		if (err == -1)
+			LOG_INF("Motion detected");
+		g_bias[0] = NAN; // invalidate calibration
+	}
+	else
+	{
+		LOG_INF("Gyroscope bias: %.5f %.5f %.5f", (double)g_bias[0], (double)g_bias[1], (double)g_bias[2]);
+	}
+
+	float zero[3] = {0};
+	if (!v_epsilon(g_bias, zero, 50.0))
+	{
+		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
+		LOG_WRN("Gyro calibration invalid or aborted, keeping previous bias");
+		LOG_INF("Gyroscope bias: %.5f %.5f %.5f", (double)gyroBias[0], (double)gyroBias[1], (double)gyroBias[2]);
+		return;
+	}
+
+	LOG_INF("Applying gyro-only calibration");
+	memcpy(gyroBias, g_bias, sizeof(gyroBias));
+	sys_write(MAIN_GYRO_BIAS_ID, retained->gyroBias, gyroBias, sizeof(gyroBias));
+	vqf_reanchor_tcal();
+	sensor_fusion_invalidate();
+
+	LOG_INF("Finished gyro-only calibration");
+	set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_SENSOR);
+}
+
 static void sensor_calibrate_6_side(void)
 {
 	float a_inv[4][3];
@@ -599,7 +655,12 @@ static int isAccRest(float *acc, float *pre_acc, float threshold, int *t, int re
 }
 
 // TODO: setup 6 sided calibration (bias and scale, and maybe gyro ZRO?), setup temp calibration (particulary for gyro ZRO)
-int sensor_offsetBias(float *dest1, float *dest2)
+static int sensor_offsetBias(float *dest1, float *dest2)
+{
+	return sensor_offsetBias_ex(dest1, dest2, false);
+}
+
+static int sensor_offsetBias_ex(float *dest1, float *dest2, bool gyro_only)
 {
 	float rawData[3], last_a[3], last_g[3];
 	if (sensor_wait_accel(last_a, K_MSEC(1000)))
@@ -614,7 +675,7 @@ int sensor_offsetBias(float *dest1, float *dest2)
 			return -2; // Timeout
 		if (!v_epsilon(rawData, last_a, 0.1))
 			return -1; // Motion detected
-		if (!use_6_side)
+		if (!gyro_only && !use_6_side && dest1 != NULL)
 		{
 			dest1[0] += rawData[0];
 			dest1[1] += rawData[1];
@@ -633,7 +694,7 @@ int sensor_offsetBias(float *dest1, float *dest2)
 	if (i == 0)
 		return -2;
 	LOG_INF("Samples: %d", i);
-	if (!use_6_side)
+	if (!gyro_only && !use_6_side && dest1 != NULL)
 	{
 		dest1[0] /= i;
 		dest1[1] /= i;
@@ -796,23 +857,29 @@ static void sensor_sample_mag_magneto_sample(const float a[3], const float m[3])
 
 static int sensor_calibration_request(int id)
 {
-	static int requested = 0;
+	static volatile int requested = 0;
+	unsigned int key = irq_lock();
+	int ret = 0;
 	switch (id)
 	{
 	case -1: // reset/clear
 		requested = 0;
-		return 0;
+		break;
 	case 0: // read
-		return requested;
+		ret = requested;
+		break;
 	default: // write
 		if (requested != 0)
 		{
+			irq_unlock(key);
 			LOG_ERR("Sensor calibration is already running");
 			return -1;
 		}
 		requested = id;
-		return 0;
+		break;
 	}
+	irq_unlock(key);
+	return ret;
 }
 
 static void calibration_thread(void)
@@ -849,6 +916,12 @@ static void calibration_thread(void)
 				sensor_calibrate_6_side();
 			else
 				LOG_WRN("6 side calibration is disabled");
+			sensor_calibration_request(-1); // clear request
+			set_status(SYS_STATUS_CALIBRATION_RUNNING, false);
+			break;
+		case 4:
+			set_status(SYS_STATUS_CALIBRATION_RUNNING, true);
+			sensor_calibrate_gyro();
 			sensor_calibration_request(-1); // clear request
 			set_status(SYS_STATUS_CALIBRATION_RUNNING, false);
 			break;
