@@ -1,5 +1,6 @@
 #include "globals.h"
 #include "system/system.h"
+#include "system/fault.h"
 #include "system/battery_tracker.h"
 #include "sensor/sensor.h"
 #include "sensor/calibration.h"
@@ -28,15 +29,16 @@
 #include <zephyr/sys/base64.h>
 
 #include <ctype.h>
+#include <math.h>
 
 LOG_MODULE_REGISTER(console, LOG_LEVEL_INF);
 
 static void console_thread(void);
 #if USB_EXISTS
 static struct k_thread console_thread_id;
-static K_THREAD_STACK_DEFINE(console_thread_stack, 1536);
+static K_THREAD_STACK_DEFINE(console_thread_stack, 2048);
 #else
-K_THREAD_DEFINE(console_thread_id, 1536, console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, K_FP_REGS, 0);
+K_THREAD_DEFINE(console_thread_id, 2048, console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, K_FP_REGS, 0);
 #endif
 
 #define DFU_EXISTS CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER
@@ -113,6 +115,7 @@ void console_thread_create(void)
 	{
 		console_started = true;
 		k_thread_create(&console_thread_id, console_thread_stack, K_THREAD_STACK_SIZEOF(console_thread_stack), (k_thread_entry_t)console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, K_FP_REGS, K_NO_WAIT);
+		k_thread_name_set(&console_thread_id, "console");
 	}
 	else
 	{
@@ -145,6 +148,18 @@ static void print_board(void)
 	printk("\nBoard: " CONFIG_BOARD "\n");
 	printk("SOC: " CONFIG_SOC "\n");
 	printk("Target: " CONFIG_BOARD_TARGET "\n");
+}
+
+static void print_last_fault(void)
+{
+	struct fault_info f;
+	if (!fault_get_last(&f))
+	{
+		printk("LastFault: none\n");
+		return;
+	}
+	printk("LastFault: #%u%s reason=0x%X pc=0x%08X lr=0x%08X thread=%s at %ums\n",
+		f.count, f.this_boot ? " (caused last reset)" : "", f.reason, f.pc, f.lr, f.thread, f.uptime_ms);
 }
 
 static void print_sensor(void)
@@ -193,6 +208,52 @@ static void print_sensor(void)
 	int64_t idle_s = sensor_get_idle_ms(&lp) / 1000;
 	int delay_m = (int)(CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY) / 60000);
 	printk("Idle: %lldm %02llds / %dm (%s)\n", (long long)(idle_s / 60), (long long)(idle_s % 60), delay_m, lp ? "Low-Power" : "Low-Noise");
+	struct vqf_diag_info vdiag;
+	vqf_get_diag(&vdiag);
+	printk("VQF bias (dps): %.4f %.4f %.4f, rest: %s (t=%.1fs, dev=%.2f/%.2f)\n",
+		(double)vdiag.bias_dps[0], (double)vdiag.bias_dps[1], (double)vdiag.bias_dps[2],
+		vdiag.rest_detected ? "YES" : "NO", (double)vdiag.rest_t,
+		(double)vdiag.rel_dev[0], (double)vdiag.rel_dev[1]);
+	printk("ResetReas: 0x%08X, PowerHB: %u, SensorStackFree: %zu B\n",
+		sys_get_reset_reason(), sys_get_power_heartbeat(), sensor_get_stack_unused());
+	print_last_fault();
+}
+
+static void print_diag(void)
+{
+	float q[4];
+	sensor_get_quat(q);
+	float w = q[0], x = q[1], y = q[2], z = q[3];
+	const float rad_to_deg = 180.0f / 3.14159265358979323846f;
+	float sinr_cosp = 2.0f * (w * x + y * z);
+	float cosr_cosp = 1.0f - 2.0f * (x * x + y * y);
+	float roll = atan2f(sinr_cosp, cosr_cosp) * rad_to_deg;
+	float sinp = 2.0f * (w * y - z * x);
+	if (sinp > 1.0f) sinp = 1.0f;
+	if (sinp < -1.0f) sinp = -1.0f;
+	float pitch = asinf(sinp) * rad_to_deg;
+	float siny_cosp = 2.0f * (w * z + x * y);
+	float cosy_cosp = 1.0f - 2.0f * (y * y + z * z);
+	float yaw = atan2f(siny_cosp, cosy_cosp) * rad_to_deg;
+
+	struct vqf_diag_info vdiag;
+	vqf_get_diag(&vdiag);
+	bool lp = false;
+	int64_t idle_ms = sensor_get_idle_ms(&lp);
+	printk("T=%lldms Reset=0x%08X HB=%u StackFree=%zuB Mode=%s Idle=%lldms\n",
+		(long long)k_uptime_get(), sys_get_reset_reason(), sys_get_power_heartbeat(),
+		sensor_get_stack_unused(), lp ? "LP" : "LN", (long long)idle_ms);
+	printk("Q=%.5f %.5f %.5f %.5f | YPR=%.3f %.3f %.3f deg\n",
+		(double)w, (double)x, (double)y, (double)z,
+		(double)yaw, (double)pitch, (double)roll);
+	printk("Bias=%.4f %.4f %.4f dps | RestGyrLp=%.4f %.4f %.4f dps\n",
+		(double)vdiag.bias_dps[0], (double)vdiag.bias_dps[1], (double)vdiag.bias_dps[2],
+		(double)vdiag.gyr_lp_dps[0], (double)vdiag.gyr_lp_dps[1], (double)vdiag.gyr_lp_dps[2]);
+	printk("Rest=%s t=%.2fs dev=%.2f/%.2f | Ts: g=%.3fms a=%.3fms\n",
+		vdiag.rest_detected ? "YES" : "NO", (double)vdiag.rest_t,
+		(double)vdiag.rel_dev[0], (double)vdiag.rel_dev[1],
+		(double)(vdiag.gyr_ts * 1000.0f), (double)(vdiag.acc_ts * 1000.0f));
+	print_last_fault();
 }
 
 static void print_connection(void)
@@ -535,6 +596,7 @@ static void print_help(void)
 	printk("\nhelp                         Display this help text\n");
 
 	printk("\ninfo                         Get device information\n");
+	printk("diag                         Get live VQF/orientation/stack diagnostics\n");
 	printk("uptime                       Get device uptime\n");
 	printk("reboot                       Soft reset the device\n");
 	printk("shutdown                     Power off the device\n");
@@ -583,6 +645,7 @@ static void console_thread(void)
 	const char command_help[] = "help";
 
 	const char command_info[] = "info";
+	const char command_diag[] = "diag";
 	const char command_uptime[] = "uptime";
 	const char command_reboot[] = "reboot";
 	const char command_shutdown[] = "shutdown";
@@ -648,6 +711,10 @@ static void console_thread(void)
 		else if (strcmp(argv[0], command_info) == 0)
 		{
 			print_info();
+		}
+		else if (strcmp(argv[0], command_diag) == 0)
+		{
+			print_diag();
 		}
 		else if (strcmp(argv[0], command_uptime) == 0)
 		{

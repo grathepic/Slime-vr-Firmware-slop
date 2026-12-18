@@ -41,6 +41,7 @@
 
 #include "power.h"
 #include "clocks.h"
+#include "fault.h"
 
 #define ADAFRUIT_BOOTLOADER CONFIG_BUILD_OUTPUT_UF2
 
@@ -60,8 +61,8 @@ static int last_pptt_index = 0;
 static uint8_t samples = 0;
 static bool battery_low = false;
 
-static bool plugged = false;
-static bool power_init = false;
+static volatile bool plugged = false;
+static volatile bool power_init = false;
 static bool usb_plugged = false;
 static bool device_plugged = false;
 static bool device_charged = false;
@@ -93,11 +94,8 @@ static void power_wdt_expiry(struct k_timer *timer)
 	{
 		if (++power_stall_ticks >= 3) // 3 x 5 s = 15 s completely frozen
 		{
-#if ADAFRUIT_BOOTLOADER
-			if (!NRF_POWER->GPREGRET)
-				NRF_POWER->GPREGRET = 0x6d; // DFU_MAGIC_SKIP
-#endif
-			sys_reboot(SYS_REBOOT_COLD);
+			// Records the supervisor reboot in retained RAM (shown in "info"), then cold-reboots skipping DFU
+			fault_record_supervisor_reboot(FAULT_CODE_POWER_SUPERVISOR);
 		}
 	}
 	else
@@ -109,11 +107,16 @@ static void power_wdt_expiry(struct k_timer *timer)
 
 static K_TIMER_DEFINE(power_wdt_timer, power_wdt_expiry, NULL);
 
+uint32_t sys_get_power_heartbeat(void)
+{
+	return (uint32_t)atomic_get(&power_heartbeat);
+}
+
 static void disable_DFU_thread(void);
-K_THREAD_DEFINE(disable_DFU_thread_id, 256, disable_DFU_thread, NULL, NULL, NULL, DISABLE_DFU_THREAD_PRIORITY, 0, 100); // disable DFU if the system is running correctly
+K_THREAD_DEFINE(disable_DFU_thread_id, 512, disable_DFU_thread, NULL, NULL, NULL, DISABLE_DFU_THREAD_PRIORITY, 0, 100); // disable DFU if the system is running correctly
 
 static void power_thread(void);
-K_THREAD_DEFINE(power_thread_id, 1536, power_thread, NULL, NULL, NULL, POWER_THREAD_PRIORITY, K_FP_REGS, 0);
+K_THREAD_DEFINE(power_thread_id, 2048, power_thread, NULL, NULL, NULL, POWER_THREAD_PRIORITY, K_FP_REGS, 0);
 
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 

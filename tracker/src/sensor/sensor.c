@@ -102,7 +102,7 @@ static int64_t sensor_data_time; // ticks
 static bool sensor_fusion_init;
 static bool sensor_sensor_init;
 
-static bool sensor_sensor_scanning;
+static volatile bool sensor_sensor_scanning;
 
 static volatile bool main_suspended;
 static volatile bool main_ok = false;
@@ -131,9 +131,9 @@ static int sensor_scan(void);
 static int sensor_init(void);
 static void sensor_loop(void);
 static struct k_thread sensor_thread_id;
-static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 2048);
+static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 3072);
 
-K_THREAD_DEFINE(sensor_init_thread_id, 512, sensor_request_scan, true, NULL, NULL, SENSOR_REQUEST_SCAN_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(sensor_init_thread_id, 768, sensor_request_scan, true, NULL, NULL, SENSOR_REQUEST_SCAN_THREAD_PRIORITY, 0, 0);
 
 static atomic_t fusion_invalidate_pending = ATOMIC_INIT(0);
 
@@ -387,7 +387,7 @@ int sensor_scan(void)
 	return 0;
 }
 
-static bool main_running = false;
+static volatile bool main_running = false;
 
 int sensor_request_scan(bool force)
 {
@@ -406,11 +406,13 @@ int sensor_request_scan(bool force)
 		sensor_mag_dev_reg = 0xFF;
 		LOG_INF("Requested sensor scan");
 	}
-	k_thread_create(&sensor_thread_id, sensor_thread_id_stack, K_THREAD_STACK_SIZEOF(sensor_thread_id_stack), (k_thread_entry_t)sensor_scan_thread, NULL, NULL, NULL, SENSOR_SCAN_THREAD_PRIORITY, 0, K_NO_WAIT);
+	k_thread_create(&sensor_thread_id, sensor_thread_id_stack, K_THREAD_STACK_SIZEOF(sensor_thread_id_stack), (k_thread_entry_t)sensor_scan_thread, NULL, NULL, NULL, SENSOR_SCAN_THREAD_PRIORITY, K_FP_REGS, K_NO_WAIT);
+	k_thread_name_set(&sensor_thread_id, "sensor_scan");
 	k_thread_join(&sensor_thread_id, K_FOREVER); // wait for the thread to finish
 	if (sensor_sensor_init && force)
 	{
 		k_thread_create(&sensor_thread_id, sensor_thread_id_stack, K_THREAD_STACK_SIZEOF(sensor_thread_id_stack), (k_thread_entry_t)sensor_loop, NULL, NULL, NULL, SENSOR_LOOP_THREAD_PRIORITY, K_FP_REGS, K_NO_WAIT);
+		k_thread_name_set(&sensor_thread_id, "sensor_loop");
 		LOG_INF("Started sensor loop");
 	}
 	return !sensor_sensor_init;
@@ -601,6 +603,21 @@ int64_t sensor_get_idle_ms(bool *is_low_power)
 	return (now > last_active_time) ? (now - last_active_time) : 0;
 }
 
+void sensor_get_quat(float out[4])
+{
+	unsigned int key = irq_lock();
+	memcpy(out, q, sizeof(q));
+	irq_unlock(key);
+}
+
+size_t sensor_get_stack_unused(void)
+{
+	size_t unused = 0;
+	if (k_thread_stack_space_get(&sensor_thread_id, &unused) != 0)
+		return 0;
+	return unused;
+}
+
 // Check the IMU gyroscope // TODO: gyro sanity not used
  // TODO: timeouts and power management should be outside sensor! (e.g. sleeping/shutdown even if the imu completely errored out)
  // all this really means is that this should be called in sensor loop while the sensor is in an error state
@@ -726,6 +743,7 @@ static void sensor_update_sensor_state(void)
 
 int sensor_init(void)
 {
+	sensor_calibration_read();
 	q_conj(sensor_correction, inverse_sensor_correction);
 	int err;
 	LOG_INF("Sensor init, shutdown first");

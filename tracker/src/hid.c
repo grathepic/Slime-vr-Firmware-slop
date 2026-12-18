@@ -55,7 +55,7 @@ LOG_MODULE_REGISTER(hid_event, LOG_LEVEL_INF);
 
 static void hid_thread(void);
 static struct k_thread hid_thread_id;
-static K_THREAD_STACK_DEFINE(hid_thread_id_stack, 512);
+static K_THREAD_STACK_DEFINE(hid_thread_id_stack, 1024);
 
 static const uint8_t hid_report_desc[] = {
 	HID_USAGE_PAGE(HID_USAGE_GEN_DESKTOP),
@@ -71,6 +71,7 @@ static const uint8_t hid_report_desc[] = {
 void hid_thread_create(void)
 {
 	k_thread_create(&hid_thread_id, hid_thread_id_stack, K_THREAD_STACK_SIZEOF(hid_thread_id_stack), (k_thread_entry_t)hid_thread, NULL, NULL, NULL, HID_THREAD_PRIORITY, 0, K_NO_WAIT);
+	k_thread_name_set(&hid_thread_id, "hid");
 }
 
 void hid_thread_abort(void)

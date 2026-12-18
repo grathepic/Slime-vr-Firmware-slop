@@ -31,7 +31,7 @@ static struct nvs_fs fs;
 LOG_MODULE_REGISTER(system, LOG_LEVEL_INF);
 
 static void temp_thread(void);
-K_THREAD_DEFINE(temp_thread_id, 512, temp_thread, NULL, NULL, NULL, TEMP_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(temp_thread_id, 1024, temp_thread, NULL, NULL, NULL, TEMP_THREAD_PRIORITY, K_FP_REGS, 0);
 
 #if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios) // Alternate button if available to use as "reset key"
 #define BUTTON_EXISTS true
@@ -179,14 +179,22 @@ static inline void sys_nvs_init(void)
 }
 
 static bool ram_retention_valid = false;
+static uint32_t boot_reset_reason = 0;
+
+uint32_t sys_get_reset_reason(void)
+{
+	return boot_reset_reason;
+}
 
 static int sys_retained_init(void)
 {
 	// Not clearing RESETREAS here
 #ifdef NRF_RESET
-	bool reset_pin_reset = NRF_RESET->RESETREAS & RESET_RESETREAS_RESETPIN_Msk;
+	boot_reset_reason = NRF_RESET->RESETREAS;
+	bool reset_pin_reset = boot_reset_reason & RESET_RESETREAS_RESETPIN_Msk;
 #else
-	bool reset_pin_reset = NRF_POWER->RESETREAS & POWER_RESETREAS_RESETPIN_Msk;
+	boot_reset_reason = NRF_POWER->RESETREAS;
+	bool reset_pin_reset = boot_reset_reason & POWER_RESETREAS_RESETPIN_Msk;
 #endif
 	// on most nrf, reset by pin reset will clear retained
 	if (!reset_pin_reset) // if reset reason is not by pin reset, system automatically trusts retained state

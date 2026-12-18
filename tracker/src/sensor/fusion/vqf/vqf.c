@@ -606,6 +606,27 @@ void vqf_get_relative_rest_deviations(float *out)
 	getRelativeRestDeviations(&params, &state, out);
 }
 
+void vqf_get_diag(struct vqf_diag_info *out)
+{
+	if (!out)
+		return;
+	const float rad_to_deg = 180.0f / (float)M_PI;
+	vqf_real_t rel[2] = {0.0f, 0.0f};
+	unsigned int key = irq_lock();
+	for (int i = 0; i < 3; i++) {
+		out->bias_dps[i] = state.bias[i] * rad_to_deg;
+		out->gyr_lp_dps[i] = state.restLastGyrLp[i] * rad_to_deg;
+	}
+	out->rest_detected = state.restDetected;
+	out->rest_t = state.restT;
+	out->gyr_ts = coeffs.gyrTs;
+	out->acc_ts = coeffs.accTs;
+	getRelativeRestDeviations(&params, &state, rel);
+	irq_unlock(key);
+	out->rel_dev[0] = rel[0];
+	out->rel_dev[1] = rel[1];
+}
+
 const sensor_fusion_t sensor_fusion_vqf = {
 	*vqf_init,
 	*vqf_load,

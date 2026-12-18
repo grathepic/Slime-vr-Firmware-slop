@@ -31,6 +31,8 @@ const char *sensor_get_sensor_fusion_name(void);
 
 int sensor_get_sensor_temperature(float *);
 int64_t sensor_get_idle_ms(bool *is_low_power);
+void sensor_get_quat(float out[4]);
+size_t sensor_get_stack_unused(void);
 
 int sensor_request_scan(bool force);
 

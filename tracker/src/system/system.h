@@ -22,6 +22,7 @@
 #define MAIN_GYRO_TCAL_ID 32
 
 int sys_get_die_temperature(float *ptr);
+uint32_t sys_get_reset_reason(void);
 
 void configure_sense_pins(void);
 

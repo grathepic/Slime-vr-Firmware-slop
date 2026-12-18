@@ -43,7 +43,18 @@ void vqf_reanchor_tcal(void);
 void vqf_reanchor_tcal_delta(const float delta_b[3]);
 void vqf_reset_tcal(void);
 void vqf_flush_tcal(void);
+struct vqf_diag_info {
+	float bias_dps[3];
+	float gyr_lp_dps[3];
+	float rel_dev[2];
+	float rest_t;
+	float gyr_ts;
+	float acc_ts;
+	bool rest_detected;
+};
+
 void vqf_get_tcal_info(struct vqf_tcal_info *out);
+void vqf_get_diag(struct vqf_diag_info *out);
 void vqf_reset_prev_gyr(void);
 
 void vqf_init(float g_time, float a_time, float m_time);

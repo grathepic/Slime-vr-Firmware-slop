@@ -46,7 +46,7 @@
 LOG_MODULE_REGISTER(esb_event, LOG_LEVEL_INF);
 
 static void esb_thread(void);
-K_THREAD_DEFINE(esb_thread_id, 1536, esb_thread, NULL, NULL, NULL, ESB_THREAD_PRIORITY, K_FP_REGS, 0);
+K_THREAD_DEFINE(esb_thread_id, 2048, esb_thread, NULL, NULL, NULL, ESB_THREAD_PRIORITY, K_FP_REGS, 0);
 
 static inline uint64_t read_u48_le(const uint8_t *p)
 {

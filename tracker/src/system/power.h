@@ -34,6 +34,7 @@ void sys_request_system_dfu_uf2(bool immediate);
 void sys_request_system_dfu_serial(bool immediate);
 
 bool vin_read(void);
+uint32_t sys_get_power_heartbeat(void);
 
 enum power_state_request {
 	POWER_REQUEST_CLEAR = -1,

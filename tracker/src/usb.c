@@ -54,6 +54,7 @@ static void status_cb(enum usb_dc_status_code status, const uint8_t *param)
 		set_status(SYS_STATUS_USB_CONNECTED, true);
 		pm_device_action_run(cons, PM_DEVICE_ACTION_RESUME);
 		k_thread_create(&usb_ctrl_thread_id, usb_ctrl_thread_stack, K_THREAD_STACK_SIZEOF(usb_ctrl_thread_stack), (k_thread_entry_t)usb_ctrl_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, 0, K_NO_WAIT);
+		k_thread_name_set(&usb_ctrl_thread_id, "usb_ctrl");
 		if (use_hid)
 			hid_thread_create();
 		break;

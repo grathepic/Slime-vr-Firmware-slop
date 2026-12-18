@@ -122,6 +122,13 @@ jobs:
             fi
           }
 
+          dump_kconfig() {
+            local cfg
+            cfg=$(find "$1" -path '*zephyr/.config' | head -n 1)
+            echo "=== Key Kconfig values for $1 ($cfg) ==="
+            grep -E '^(# )?CONFIG_(FPU|FPU_SHARING|FP_HARDABI|FP_SOFTABI|SPEED_OPTIMIZATIONS|SIZE_OPTIMIZATIONS|HW_STACK_PROTECTION|ISR_STACK_SIZE|MAIN_STACK_SIZE|RESET_ON_FATAL_ERROR|USB_DEVICE_SOF)[ =]' "$cfg" || true
+          }
+
           run_west_build() {
             local label="$1"
             shift
@@ -146,6 +153,7 @@ jobs:
             -DNCS_TOOLCHAIN_VERSION=NONE \
             -DBOARD_ROOT="${APP_ROOT}/tracker"
           copy_output build_fuiminiv1 tracker uf2 "${OUT_DIR}/Fuimini_V1_ICM45686_Tracker.uf2"
+          dump_kconfig build_fuiminiv1
 
           run_west_build "2/3: Building Fuimini V2 (LSM6DSV)" \
             --board fuiminiv2_uf2/nrf52833 \
@@ -155,6 +163,7 @@ jobs:
             -DNCS_TOOLCHAIN_VERSION=NONE \
             -DBOARD_ROOT="${APP_ROOT}/tracker"
           copy_output build_fuiminiv2 tracker uf2 "${OUT_DIR}/Fuimini_V2_LSM6DSV_Tracker.uf2"
+          dump_kconfig build_fuiminiv2
 
           run_west_build "3/3: Building Holyiot-21017 Receiver" \
             --board holyiot_21017/nrf52840 \
