@@ -171,6 +171,7 @@ static void print_help(void)
 	printk("uptime                       Get device uptime\n");
 	printk("list                         Get paired devices\n");
 	printk("calibrate [all|<id>]         Gyro-only ZRO calibrate active trackers\n");
+	printk("shutdown [all|<id>]          Power off active trackers wirelessly\n");
 	printk("reboot                       Soft reset the device\n");
 	printk("\nadd <address>                Manually add a device\n");
 	printk("pair                         Enter pairing mode\n");
@@ -201,6 +202,8 @@ static void console_thread(void)
 	const char command_list[] = "list";
 	const char command_calibrate[] = "calibrate";
 	const char command_cal[] = "cal";
+	const char command_shutdown[] = "shutdown";
+	const char command_sleep[] = "sleep";
 	const char command_reboot[] = "reboot";
 	const char command_add[] = "add";
 	const char command_ping[] = "ping";
@@ -288,6 +291,18 @@ static void console_thread(void)
 			{
 				int id = (int)parse_u64(argv[1], 10);
 				esb_calibrate_trackers(id);
+			}
+		}
+		else if (strcmp(argv[0], command_shutdown) == 0 || strcmp(argv[0], command_sleep) == 0)
+		{
+			if (argc == 1 || strcmp(argv[1], "all") == 0)
+			{
+				esb_shutdown_trackers(-1);
+			}
+			else
+			{
+				int id = (int)parse_u64(argv[1], 10);
+				esb_shutdown_trackers(id);
 			}
 		}
 		else if (strcmp(argv[0], command_reboot) == 0)

@@ -221,7 +221,17 @@ void vqf_update_temp(float temp_c)
 	// Never learn thermal slopes while USB-connected/charging (charger PCB heat gradient differs
 	// from body heat) or while manual calibration is running.
 	if (get_status(SYS_STATUS_USB_CONNECTED | SYS_STATUS_PLUGGED | SYS_STATUS_CALIBRATION_RUNNING))
+	{
+		// Safe opportunity to persist dirty TCal to flash while resting on charger/USB (never mid-VRChat)
+		static int64_t last_idle_flush_ms = 0;
+		if (tcal_dirty && getRestDetected(&state) && !get_status(SYS_STATUS_CALIBRATION_RUNNING) &&
+		    (last_idle_flush_ms == 0 || (now - last_idle_flush_ms) >= 1800000))
+		{
+			last_idle_flush_ms = now;
+			vqf_flush_tcal();
+		}
 		return;
+	}
 
 	// Require well-settled rest (>= 5 s, ~8.3 restFilterTau time constants -> 99.98% settled)
 	// and quiet relative deviations so subtle breathing/swaying cannot contaminate the fit.

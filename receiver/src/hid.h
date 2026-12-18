@@ -23,9 +23,13 @@
 #ifndef SLIMENRF_HID
 #define SLIMENRF_HID
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 void hid_init(void);
+
+void hid_set_usb_enabled(bool enabled);
 
 void hid_int_in_ready(void);
 

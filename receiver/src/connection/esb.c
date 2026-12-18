@@ -467,7 +467,7 @@ void esb_ping(uint64_t receiver_addr, uint8_t channel) {
 	esb_set_state(SEND_PING);
 }
 
-int esb_calibrate_trackers(int target_id) {
+static int esb_broadcast_tracker_cmd(uint8_t packet_id, const char *label, const char *note, int target_id) {
 	if (esb_get_state() != ACTIVE) {
 		printk("Receiver is not active yet, try again in a moment.\n");
 		return 0;
@@ -492,7 +492,7 @@ int esb_calibrate_trackers(int target_id) {
 		tracker_packet_t msg = {0};
 		msg.length = 3;
 		msg.data[0] = 0;
-		msg.data[1] = ESB_PACKET_CALIBRATE_GYRO;
+		msg.data[1] = packet_id;
 		msg.data[2] = (uint8_t)i;
 		if (k_msgq_put(&tracker_queues[i], &msg, K_NO_WAIT) == 0) {
 			queued[i] = true;
@@ -501,7 +501,7 @@ int esb_calibrate_trackers(int target_id) {
 	}
 
 	if (queued_count == 0) {
-		printk("No active trackers found (make sure trackers are powered on in the rack).\n");
+		printk("No active trackers found (make sure trackers are powered on).\n");
 		return 0;
 	}
 
@@ -522,7 +522,7 @@ int esb_calibrate_trackers(int target_id) {
 	}
 
 	int delivered = 0;
-	printk("Gyro-only ZRO calibration delivered to:");
+	printk("%s delivered to:", label);
 	for (int i = start_id; i <= end_id; ++i) {
 		if (!queued[i]) {
 			continue;
@@ -531,15 +531,31 @@ int esb_calibrate_trackers(int target_id) {
 			printk(" #%d", i);
 			delivered++;
 		} else {
-			// Purge undelivered command so a powered-off tracker never calibrates later
+			// Purge undelivered command so a powered-off tracker never executes it later
 			k_msgq_purge(&tracker_queues[i]);
 		}
 	}
 	if (delivered == 0) {
 		printk(" none");
 	}
-	printk(" (%d/%d active). Keep rack still for ~4 seconds!\n", delivered, queued_count);
+	printk(" (%d/%d active).%s\n", delivered, queued_count, note);
 	return delivered;
+}
+
+int esb_calibrate_trackers(int target_id) {
+	return esb_broadcast_tracker_cmd(
+		ESB_PACKET_CALIBRATE_GYRO,
+		"Gyro-only ZRO calibration",
+		" Keep rack still for ~4 seconds!",
+		target_id);
+}
+
+int esb_shutdown_trackers(int target_id) {
+	return esb_broadcast_tracker_cmd(
+		ESB_PACKET_SHUTDOWN,
+		"Shutdown command",
+		" Trackers are powering off.",
+		target_id);
 }
 
 int clocks_start(void) {

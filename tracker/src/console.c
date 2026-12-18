@@ -101,18 +101,35 @@ static uint8_t meow_colors[] = {
 	177
 };
 
+static void print_help(void);
+#if USB_EXISTS
+static bool console_started = false;
+#endif
+
 void console_thread_create(void)
 {
 #if USB_EXISTS
-	k_thread_create(&console_thread_id, console_thread_stack, K_THREAD_STACK_SIZEOF(console_thread_stack), (k_thread_entry_t)console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, K_FP_REGS, K_NO_WAIT);
+	if (!console_started)
+	{
+		console_started = true;
+		k_thread_create(&console_thread_id, console_thread_stack, K_THREAD_STACK_SIZEOF(console_thread_stack), (k_thread_entry_t)console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, K_FP_REGS, K_NO_WAIT);
+	}
+	else
+	{
+		while (log_data_pending())
+			k_usleep(1);
+		k_msleep(100);
+		printk("*** " CONFIG_USB_DEVICE_MANUFACTURER " " CONFIG_USB_DEVICE_PRODUCT " ***\n");
+		printk(FW_STRING);
+		print_help();
+	}
 #endif
 }
 
 void console_thread_abort(void)
 {
-#if USB_EXISTS
-	k_thread_abort(&console_thread_id);
-#endif
+	// Do not abort console_thread: Zephyr's console_getline_init() cannot safely be
+	// called twice and aborting mid-command could orphan nvs_lock or retained_mutex.
 }
 
 static void print_board(void)
@@ -171,6 +188,10 @@ static void print_sensor(void)
 	printk("Gyro TCal slope (dps/C): %.4f %.4f %.4f, offset (dps): %.4f %.4f %.4f\n",
 		(double)tinfo.slope[0], (double)tinfo.slope[1], (double)tinfo.slope[2],
 		(double)tinfo.offset[0], (double)tinfo.offset[1], (double)tinfo.offset[2]);
+	bool lp = false;
+	int64_t idle_s = sensor_get_idle_ms(&lp) / 1000;
+	int delay_m = (int)(CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY) / 60000);
+	printk("Idle: %lldm %02llds / %dm (%s)\n", (long long)(idle_s / 60), (long long)(idle_s % 60), delay_m, lp ? "Low-Power" : "Low-Noise");
 }
 
 static void print_connection(void)

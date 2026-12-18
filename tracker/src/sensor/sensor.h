@@ -30,6 +30,7 @@ const char *sensor_get_sensor_mag_name(void);
 const char *sensor_get_sensor_fusion_name(void);
 
 int sensor_get_sensor_temperature(float *);
+int64_t sensor_get_idle_ms(bool *is_low_power);
 
 int sensor_request_scan(bool force);
 

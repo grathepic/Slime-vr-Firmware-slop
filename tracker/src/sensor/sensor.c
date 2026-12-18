@@ -589,22 +589,51 @@ enum sensor_sensor_timeout {
 static enum sensor_sensor_timeout sensor_timeout = SENSOR_SENSOR_TIMEOUT_IMU;
 
 static float rest_q[4] = {1, 0, 0, 0};
+static float active_anchor_q[4] = {1, 0, 0, 0};
+static int64_t last_active_time = 0;
+static int64_t motion_start_time = 0;
+
+int64_t sensor_get_idle_ms(bool *is_low_power)
+{
+	if (is_low_power)
+		*is_low_power = (sensor_mode >= SENSOR_SENSOR_MODE_LOW_POWER);
+	int64_t now = k_uptime_get();
+	return (now > last_active_time) ? (now - last_active_time) : 0;
+}
 
 // Check the IMU gyroscope // TODO: gyro sanity not used
  // TODO: timeouts and power management should be outside sensor! (e.g. sleeping/shutdown even if the imu completely errored out)
  // all this really means is that this should be called in sensor loop while the sensor is in an error state
 static void sensor_update_sensor_state(void)
 {
+	int64_t now = k_uptime_get();
 	bool calibrating = get_status(SYS_STATUS_CALIBRATION_RUNNING);
-	// Anchor rest reference separately from continuously-updating last_q so smooth VR motion
-	// below ~50-70 deg/s never falsely triggers 33 ms Low-Power mode or WOM sleep!
-	bool q_still = sensor_fusion->get_gyro_sanity() == 0 ? q_epsilon(q, rest_q, 0.005) : q_epsilon(q, rest_q, 0.05);
-	bool resting = q_still && (fusion_id != FUSION_VQF || vqf_get_rest_detected());
-	if (!resting)
-		memcpy(rest_q, q, sizeof(rest_q));
+
+	// For VQF, use its drift-immune rest detector directly: checking q against a frozen rest_q
+	// within 0.005 rad (0.286 deg) false-wakes whenever tiny residual gyro/gravity drift accumulates
+	// over minutes, bouncing out of Low-Power and resetting the 6-hour shutdown timer forever!
+	bool resting;
+	if (fusion_id == FUSION_VQF)
+	{
+		resting = vqf_get_rest_detected();
+	}
+	else
+	{
+		bool q_still = sensor_fusion->get_gyro_sanity() == 0 ? q_epsilon(q, rest_q, 0.005) : q_epsilon(q, rest_q, 0.05);
+		resting = q_still;
+		if (!resting)
+			memcpy(rest_q, q, sizeof(rest_q));
+	}
+
 	if (!calibrating && resting)
 	{
-		int64_t last_data_delta = k_uptime_get() - last_data_time;
+		// Track slow drift while resting so active_anchor_q stays current for real-motion detection
+		memcpy(active_anchor_q, q, sizeof(active_anchor_q));
+		motion_start_time = 0;
+
+		int64_t last_data_delta = now - last_data_time;
+		int64_t active_delta = now - last_active_time;
+
 		if (sensor_mode < SENSOR_SENSOR_MODE_LOW_POWER && last_data_delta > CONFIG_3_SETTINGS_READ(CONFIG_3_SENSOR_LP_TIMEOUT)) // No motion in lp timeout
 		{
 			LOG_INF("No motion from sensors in %dms", CONFIG_3_SETTINGS_READ(CONFIG_3_SENSOR_LP_TIMEOUT));
@@ -615,12 +644,12 @@ static void sensor_update_sensor_state(void)
 			sensor_mode = SENSOR_SENSOR_MODE_LOW_POWER_2;
 		if (CONFIG_1_SETTINGS_READ(CONFIG_1_USE_ACTIVE_TIMEOUT))
 		{
-			if (sensor_timeout < SENSOR_SENSOR_TIMEOUT_ACTIVITY && last_data_delta > CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_THRESHOLD)) // higher priority than IMU timeout
+			if (sensor_timeout < SENSOR_SENSOR_TIMEOUT_ACTIVITY && active_delta > CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_THRESHOLD)) // higher priority than IMU timeout
 			{
 				LOG_INF("Switching to activity timeout");
 				sensor_timeout = SENSOR_SENSOR_TIMEOUT_ACTIVITY;
 			}
-			if (sensor_timeout == SENSOR_SENSOR_TIMEOUT_ACTIVITY && last_data_delta > CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY))
+			if (sensor_timeout == SENSOR_SENSOR_TIMEOUT_ACTIVITY && active_delta > CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY))
 			{
 				LOG_INF("No motion from sensors in %dm", CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY) / 60000);
 				// Queue power state request, it is possible for the request to be overridden so the thread may continue unaware
@@ -643,7 +672,7 @@ static void sensor_update_sensor_state(void)
 		switch (sensor_timeout)
 		{
 		case SENSOR_SENSOR_TIMEOUT_ACTIVITY:
-			connection_update_sensor_timeout_time(CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY) - last_data_delta);
+			connection_update_sensor_timeout_time(CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY) - active_delta);
 			break;
 		case SENSOR_SENSOR_TIMEOUT_IMU:
 			if (CONFIG_1_SETTINGS_READ(CONFIG_1_USE_IMU_TIMEOUT) && CONFIG_0_SETTINGS_READ(CONFIG_0_USE_IMU_WAKE_UP))
@@ -658,12 +687,29 @@ static void sensor_update_sensor_state(void)
 	else
 	{
 		if (sensor_mode == SENSOR_SENSOR_MODE_LOW_POWER_2 || sensor_timeout == SENSOR_SENSOR_TIMEOUT_IMU_ELAPSED)
-			last_suspend_attempt_time = k_uptime_get();
-		last_data_time = k_uptime_get();
-		if (sensor_timeout == SENSOR_SENSOR_TIMEOUT_IMU_ELAPSED) // Resetting IMU timeout
-			sensor_timeout = SENSOR_SENSOR_TIMEOUT_IMU;
+			last_suspend_attempt_time = now;
+		last_data_time = now;
 		sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
-		connection_update_sensor_timeout_time(INT64_MAX);
+
+		if (motion_start_time == 0)
+			motion_start_time = now;
+
+		// Only reset the long activity shutdown timer on real motion (>2.5 deg rotation or >1.5 s continuous non-rest)
+		// so a brief floor vibration or bumping the charging rack never wipes out hours of idle time.
+		bool real_motion = calibrating || !q_epsilon(q, active_anchor_q, 0.044f) || ((now - motion_start_time) > 1500);
+		if (real_motion)
+		{
+			last_active_time = now;
+			memcpy(active_anchor_q, q, sizeof(active_anchor_q));
+			if (sensor_timeout == SENSOR_SENSOR_TIMEOUT_IMU_ELAPSED || sensor_timeout == SENSOR_SENSOR_TIMEOUT_ACTIVITY_ELAPSED)
+				sensor_timeout = SENSOR_SENSOR_TIMEOUT_IMU;
+			connection_update_sensor_timeout_time(INT64_MAX);
+		}
+		else if (sensor_timeout == SENSOR_SENSOR_TIMEOUT_IMU_ELAPSED)
+		{
+			sensor_timeout = SENSOR_SENSOR_TIMEOUT_IMU;
+			connection_update_sensor_timeout_time(INT64_MAX);
+		}
 	}
 }
 
@@ -832,6 +878,7 @@ void sensor_loop(void)
 	while (1)
 	{
 		int64_t time_begin = k_uptime_get();
+		bool reconfig = false;
 		if (main_ok)
 		{
 #if DEBUG
@@ -850,7 +897,7 @@ void sensor_loop(void)
 			sys_interface_resume();
 
 			// Trigger reconfig on sensor mode change
-			bool reconfig = last_sensor_mode != sensor_mode;
+			reconfig = last_sensor_mode != sensor_mode;
 			last_sensor_mode = sensor_mode;
 
 			// Read IMU temperature at 10 Hz (removes >94% of redundant I2C/SPI bus reads)
@@ -1069,8 +1116,8 @@ void sensor_loop(void)
 				packet_errors = 0;
 			}
 
-			// Also check if expected number of timesteps when using FIFO threshold, if FIFO threshold is being used
-			if (last_sensor_fifo_threshold && processed_timesteps && processed_timesteps != last_sensor_fifo_threshold)
+			// Also check if expected number of timesteps when using FIFO threshold (skip transition frames)
+			if (!reconfig && last_sensor_fifo_threshold && processed_timesteps && processed_timesteps != last_sensor_fifo_threshold)
 				LOG_WRN("Expected %d timestep%s, got %d", last_sensor_fifo_threshold, last_sensor_fifo_threshold == 1 ? "" : "s", processed_timesteps);
 
 			// Update fusion gyro sanity? // TODO: use to detect drift and correct or suspend tracking
@@ -1123,7 +1170,7 @@ void sensor_loop(void)
 		main_running = false;
 		int64_t time_delta = k_uptime_get() - time_begin;
 
-		if (time_delta > sensor_update_time_ms && time_delta > max_loop_time)
+		if (!reconfig && time_delta > sensor_update_time_ms && time_delta > max_loop_time)
 			max_loop_time = time_delta;
 
 		if (k_uptime_get() - last_status_time > STATUS_INTERVAL_MS)

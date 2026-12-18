@@ -34,7 +34,7 @@ K_THREAD_DEFINE(usb_init_thread_id, 512, usb_init_thread, NULL, NULL, NULL, USB_
 
 static void usb_ctrl_thread(void);
 static struct k_thread usb_ctrl_thread_id;
-static K_THREAD_STACK_DEFINE(usb_ctrl_thread_stack, 512);
+static K_THREAD_STACK_DEFINE(usb_ctrl_thread_stack, 1024);
 
 #if NRF5_BOOTLOADER
 static const struct device *gpio_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));

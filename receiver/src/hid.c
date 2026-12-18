@@ -74,7 +74,7 @@ static const uint8_t hid_report_desc[] = {
 };
 
 uint16_t sent_device_addr = 0;
-bool usb_enabled = false;
+volatile bool usb_enabled = false;
 int64_t last_registration_sent = 0;
 
 static void packet_device_addr(uint8_t *report, uint16_t id) // associate id and tracker address
@@ -261,9 +261,19 @@ SYS_INIT(composite_pre_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DEVICE);
 
 void hid_init(void)
 {
-	usb_enabled = true;
-	if (!atomic_test_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG)) {
-		k_work_submit(&report_read);
+	usb_enabled = false;
+}
+
+void hid_set_usb_enabled(bool enabled)
+{
+	usb_enabled = enabled;
+	if (enabled) {
+		if (!atomic_test_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG)) {
+			k_work_submit(&report_read);
+		}
+		if (!atomic_test_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {
+			k_work_submit(&report_send);
+		}
 	}
 }
 

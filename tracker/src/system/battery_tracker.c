@@ -113,7 +113,7 @@ static void update_tracker(int16_t pptt)
 
 static void update_curve(void)
 {
-	uint64_t* intervals = (uint64_t*)k_malloc(sizeof(uint64_t) * 19);
+	uint64_t intervals[19];
 	uint64_t curve_runtime = 0;
 
 	int8_t first_valid = -1;
@@ -148,12 +148,10 @@ static void update_curve(void)
 	if (valid_intervals < 2 || first_valid < 0) // not enough data
 	{
 		LOG_WRN("Not enough data to calculate discharge curve");
-		k_free(intervals);
 		return;
 	}
 
-	int16_t* curve = (int16_t*)k_malloc(sizeof(int16_t) * 18);
-	memset(curve, 0, sizeof(int16_t) * 18);
+	int16_t curve[18] = {0};
 	uint64_t runtime = 0;
 
 	// curve can be calculated for intervals between first_valid and last_valid
@@ -173,10 +171,8 @@ static void update_curve(void)
 		LOG_DBG("Map %5.2f%% -> %5.2f%%, %llu us", (i + 1) * 5.0, (double)curve[i] / 100.0, k_ticks_to_us_floor64(intervals[i]));
 #endif
 	}
-	k_free(intervals);
 
-	sys_write(BATT_STATS_CURVE_ID, retained->battery_pptt_curve, curve, sizeof(int16_t) * 18);
-	k_free(curve);
+	sys_write(BATT_STATS_CURVE_ID, retained->battery_pptt_curve, curve, sizeof(curve));
 	valid_result &= (uint8_t)~8; // invalidate remaining runtime (curve changed)
 }
 

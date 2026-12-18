@@ -28,6 +28,8 @@
 #include "hid.h"
 #include "system/battery_tracker.h"
 #include "system/clocks.h"
+#include "system/power.h"
+#include "system/status.h"
 #include "sensor/calibration.h"
 
 #include <math.h>
@@ -571,6 +573,14 @@ void connection_packet_received(uint8_t * data, uint8_t length) {
 		case ESB_PACKET_CALIBRATE_GYRO:
 			LOG_INF("Remote gyro-only ZRO calibration requested");
 			sensor_request_calibration_gyro();
+		break;
+		case ESB_PACKET_SHUTDOWN:
+			if (!get_status(SYS_STATUS_SERIAL_ACTIVE)) {
+				LOG_INF("Remote shutdown requested");
+				sys_request_system_off(false);
+			} else {
+				LOG_INF("Ignoring remote shutdown while USB serial is active");
+			}
 		break;
 	}
 }

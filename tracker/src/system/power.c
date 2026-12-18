@@ -440,26 +440,31 @@ static void sys_system_reboot(void) // TODO: add timeout
 	sys_reboot(SYS_REBOOT_COLD);
 }
 
-// TODO : Not thread safe
 static int sys_power_state_request(enum power_state_request id)
 {
-	static enum power_state_request requested = POWER_REQUEST_NORMAL;
+	static volatile enum power_state_request requested = POWER_REQUEST_NORMAL;
+	unsigned int key = irq_lock();
+	int ret = POWER_REQUEST_NORMAL;
 	switch (id)
 	{
 	case POWER_REQUEST_CLEAR:
 		requested = POWER_REQUEST_NORMAL;
-		return POWER_REQUEST_NORMAL;
+		break;
 	case POWER_REQUEST_NORMAL:
-		return requested;
+		ret = requested;
+		break;
 	default:
 		if (requested != POWER_REQUEST_NORMAL)
 		{
+			irq_unlock(key);
 			LOG_ERR("System is already entering a new power state");
 			return POWER_REQUEST_CLEAR;
 		}
 		requested = id;
-		return POWER_REQUEST_NORMAL;
+		break;
 	}
+	irq_unlock(key);
+	return ret;
 }
 
 bool vin_read(void) // blocking
@@ -579,7 +584,8 @@ static void power_thread(void)
 		default:
 			break;
 		}
-		sys_power_state_request(POWER_REQUEST_CLEAR); // clear request
+		if (requested != POWER_REQUEST_NORMAL)
+			sys_power_state_request(POWER_REQUEST_CLEAR); // clear only after handling a non-normal request
 
 		bool docked = dock_read();
 		bool charging = chg_read();
