@@ -116,8 +116,9 @@ void console_thread_create(void)
 	}
 	else
 	{
-		while (log_data_pending())
-			k_usleep(1);
+		int64_t log_deadline = k_uptime_get() + 200;
+		while (log_data_pending() && k_uptime_get() < log_deadline)
+			k_usleep(100);
 		k_msleep(100);
 		printk("*** " CONFIG_USB_DEVICE_MANUFACTURER " " CONFIG_USB_DEVICE_PRODUCT " ***\n");
 		printk(FW_STRING);
@@ -570,8 +571,9 @@ static void console_thread(void)
 {
 #if USB_EXISTS
 	console_getline_init();
-	while (log_data_pending())
-		k_usleep(1);
+	int64_t log_deadline = k_uptime_get() + 200;
+	while (log_data_pending() && k_uptime_get() < log_deadline)
+		k_usleep(100);
 	k_msleep(100);
 	printk("*** " CONFIG_USB_DEVICE_MANUFACTURER " " CONFIG_USB_DEVICE_PRODUCT " ***\n");
 #endif

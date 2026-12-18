@@ -1228,21 +1228,25 @@ void sensor_loop(void)
 	}
 }
 
-void wait_for_threads(void) // TODO: add timeout
+void wait_for_threads(void)
 {
-	while (main_running)
-		k_usleep(1); // bane of my existence. don't use k_yield()!!!!!!
+	int64_t deadline = k_uptime_get() + 500;
+	while (main_running && k_uptime_get() < deadline)
+		k_usleep(100);
 }
 
-void main_imu_suspend(void) // TODO: add timeout
+void main_imu_suspend(void)
 {
 	main_suspended = true;
 	if (!main_running) // don't suspend if already stopped (TODO: may be called from sensor thread)
 		return;
-	while (sensor_sensor_scanning)
-		k_usleep(1); // try not to interrupt scanning
-	while (main_running) // TODO: change to detect if i2c is busy
-		k_usleep(1); // try not to interrupt anything actually
+	int64_t deadline = k_uptime_get() + 500;
+	while (sensor_sensor_scanning && k_uptime_get() < deadline)
+		k_usleep(100); // try not to interrupt scanning
+	while (main_running && k_uptime_get() < deadline) // TODO: change to detect if i2c is busy
+		k_usleep(100); // try not to interrupt anything actually
+	if (main_running)
+		LOG_WRN("Timed out waiting for sensor_thread before suspend");
 	k_thread_suspend(&sensor_thread_id);
 	LOG_INF("Suspended sensor thread");
 }

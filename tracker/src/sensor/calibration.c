@@ -238,22 +238,24 @@ void sensor_calibration_clear_mag(float m_inv[][3], bool write)
 	}
 }
 
+static K_SEM_DEFINE(cal_wake_sem, 0, 1);
+
 void sensor_request_calibration(void)
 {
 	if (sensor_calibration_request(1) == 0)
-		k_thread_resume(calibration_thread_id);
+		k_sem_give(&cal_wake_sem);
 }
 
 void sensor_request_calibration_gyro(void)
 {
 	if (sensor_calibration_request(4) == 0)
-		k_thread_resume(calibration_thread_id);
+		k_sem_give(&cal_wake_sem);
 }
 
 void sensor_request_calibration_6_side(void)
 {
 	if (sensor_calibration_request(2) == 0)
-		k_thread_resume(calibration_thread_id);
+		k_sem_give(&cal_wake_sem);
 }
 
 void sensor_request_calibration_mag(void)
@@ -261,7 +263,7 @@ void sensor_request_calibration_mag(void)
 	magneto_progress |= 1 << 7;
 	if (magneto_progress == 0b10111111)
 		magneto_progress |= 1 << 6;
-	k_thread_resume(calibration_thread_id);
+	k_sem_give(&cal_wake_sem);
 }
 
 static float aBuf[3] = {0};
@@ -938,9 +940,9 @@ static void calibration_thread(void)
 			break;
 		}
 		if (requested == 0) // no calibration request
-			k_thread_suspend(calibration_thread_id);
+			k_sem_take(&cal_wake_sem, K_FOREVER);
 		else if (requested == 3) // mag calibration interval
-			k_msleep(100);
+			k_sem_take(&cal_wake_sem, K_MSEC(100));
 		else
 			k_msleep(5);
 	}

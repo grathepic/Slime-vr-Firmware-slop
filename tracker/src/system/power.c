@@ -78,6 +78,37 @@ static void sys_system_reboot(void);
 static int sys_power_state_request(enum power_state_request id);
 static K_SEM_DEFINE(power_req_sem, 0, 1);
 
+// ISR-level supervisor for power_thread: runs in RTC1 timer ISR (unblockable by mutexes or threads,
+// and unlike nRF52 hardware WDT, cannot interfere with System OFF or the Adafruit UF2 bootloader).
+// If power_thread ever freezes for >15 s, automatically cold-reboots to restore USB/button/charging.
+static atomic_t power_heartbeat = ATOMIC_INIT(0);
+static atomic_val_t power_last_hb = 0;
+static uint8_t power_stall_ticks = 0;
+
+static void power_wdt_expiry(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+	atomic_val_t hb = atomic_get(&power_heartbeat);
+	if (hb == power_last_hb)
+	{
+		if (++power_stall_ticks >= 3) // 3 x 5 s = 15 s completely frozen
+		{
+#if ADAFRUIT_BOOTLOADER
+			if (!NRF_POWER->GPREGRET)
+				NRF_POWER->GPREGRET = 0x6d; // DFU_MAGIC_SKIP
+#endif
+			sys_reboot(SYS_REBOOT_COLD);
+		}
+	}
+	else
+	{
+		power_last_hb = hb;
+		power_stall_ticks = 0;
+	}
+}
+
+static K_TIMER_DEFINE(power_wdt_timer, power_wdt_expiry, NULL);
+
 static void disable_DFU_thread(void);
 K_THREAD_DEFINE(disable_DFU_thread_id, 256, disable_DFU_thread, NULL, NULL, NULL, DISABLE_DFU_THREAD_PRIORITY, 0, 100); // disable DFU if the system is running correctly
 
@@ -185,6 +216,7 @@ void sys_interface_resume(void)
 
 static void configure_system_off(void)
 {
+	k_timer_stop(&power_wdt_timer);
 	if (get_status(SYS_STATUS_SENSOR_ERROR))
 		LOG_WRN("Entering new power state while sensor error is raised");
 	if (get_status(SYS_STATUS_SYSTEM_ERROR))
@@ -471,10 +503,11 @@ static int sys_power_state_request(enum power_state_request id)
 	return ret;
 }
 
-bool vin_read(void) // blocking
+bool vin_read(void) // blocking (bounded)
 {
-	while (!power_init)
-		k_usleep(1); // wait for first battery read
+	int64_t deadline = k_uptime_get() + 2000;
+	while (!power_init && k_uptime_get() < deadline)
+		k_usleep(100); // wait for first battery read
 	return plugged;
 }
 
@@ -552,9 +585,11 @@ static void update_battery(int16_t battery_pptt)
 static void power_thread(void)
 {
 	set_led(SYS_LED_PATTERN_ACTIVE_PERSIST, SYS_LED_PRIORITY_SYSTEM); // TODO: allow disabling active pattern?
+	k_timer_start(&power_wdt_timer, K_SECONDS(5), K_SECONDS(5));
 
 	while (1)
 	{
+		atomic_inc(&power_heartbeat);
 #if DT_NODE_HAS_STATUS_OKAY(DT_NODELABEL(uart0))
 		const struct device *const uart = DEVICE_DT_GET(DT_NODELABEL(uart0));
 		pm_device_action_run(uart, PM_DEVICE_ACTION_SUSPEND);

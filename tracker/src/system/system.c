@@ -338,6 +338,7 @@ int set_sensor_clock(bool enable, float rate, float *actual_rate)
 
 #if BUTTON_EXISTS // Alternate button if available to use as "reset key"
 static const struct gpio_dt_spec button0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
+static K_SEM_DEFINE(button_wake_sem, 0, 1);
 static volatile int64_t press_time = 0;
 static volatile int64_t last_press_duration = 0;
 bool button_held_from_init = false;
@@ -353,7 +354,7 @@ static void button_interrupt_handler(const struct device *dev, struct gpio_callb
 	else if (press_time && pressed) // unusual press event on button already pressed
 		return;
 	press_time = pressed ? current_time : 0;
-	k_thread_resume(button_thread_id);
+	k_sem_give(&button_wake_sem);
 }
 
 static struct gpio_callback button_cb_data;
@@ -452,9 +453,9 @@ static void button_thread(void)
 			}
 		}
 		if (!press_time && !last_press)
-			k_thread_suspend(button_thread_id);
+			k_sem_take(&button_wake_sem, K_FOREVER);
 		else
-			k_msleep(20);
+			k_sem_take(&button_wake_sem, K_MSEC(20));
 	}
 }
 #endif
