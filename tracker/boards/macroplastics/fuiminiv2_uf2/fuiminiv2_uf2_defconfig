@@ -14,10 +14,10 @@ CONFIG_SENSOR_ROTATION_0=y
 
 # Preserve exact b30 / Macroplastics User Manual UX:
 # - Multi-press actions: 2x Calibrate, 3x Pair, 4x DFU Update mode
-# - 6-hour active shutdown timeout (matches v2-b30.uf2)
+# - 2-hour active shutdown timeout
 CONFIG_USER_EXTRA_ACTIONS=y
 CONFIG_SHUTDOWN_ON_ACTIVE_TIMEOUT=y
-CONFIG_ACTIVE_TIMEOUT_DELAY=21600000
+CONFIG_ACTIVE_TIMEOUT_DELAY=7200000
 
 # No magnetometer populated on Fuimini V2
 CONFIG_SENSOR_USE_MAG=n
@@ -35,7 +35,7 @@ CONFIG_SENSOR_GYRO_FS=2000
 CONFIG_SENSOR_LP_TIMEOUT=1500
 
 # Keep hardware INT1 (P0.30) for DRDY FIFO interrupts, but disable 5-15 s WOM deep sleep
-# so Fuimini V2 matches stock v2-b30.uf2 (stays awake with 6-hour active shutdown timeout)
+# so Fuimini V2 stays awake with the 2-hour active shutdown timeout
 CONFIG_USE_IMU_WAKE_UP=n
 
 # Fuimini V2 uses P0.00 (XL1) as LED 3.3V LDO enable (no LFCLK XTAL populated).
