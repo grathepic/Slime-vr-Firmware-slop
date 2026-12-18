@@ -98,7 +98,7 @@ struct con_stat {
 // };
 
 bool is_rotation_packet(uint8_t pid) {
-	return pid == 1 || pid == 2 || pid == 4 || pid == 6 || pid == 7;
+	return pid == 1 || pid == 2 || pid == 4 || pid == 7;
 }
 
 struct con_stat statistics[MAX_TRACKERS];

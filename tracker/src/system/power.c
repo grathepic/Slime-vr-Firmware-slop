@@ -76,6 +76,7 @@ static void sys_system_off(bool silent);
 static void sys_system_reboot(void);
 
 static int sys_power_state_request(enum power_state_request id);
+static K_SEM_DEFINE(power_req_sem, 0, 1);
 
 static void disable_DFU_thread(void);
 K_THREAD_DEFINE(disable_DFU_thread_id, 256, disable_DFU_thread, NULL, NULL, NULL, DISABLE_DFU_THREAD_PRIORITY, 0, 100); // disable DFU if the system is running correctly
@@ -370,7 +371,7 @@ static void sys_WOM(bool force) // TODO: if IMU interrupt does not exist what do
 	LOG_INF("Configured IMU wake up GPIO");
 	LOG_INF("Powering off nRF");
 	sys_update_battery_tracker(current_battery_pptt, device_plugged);
-//	retained_update();
+	retained_update();
 	wait_for_logging();
 #if ADAFRUIT_BOOTLOADER // if using Adafruit bootloader, always skip dfu for next boot
 	NRF_POWER->GPREGRET = 0x6d; // DFU_MAGIC_SKIP
@@ -385,6 +386,7 @@ static void sys_WOM(bool force) // TODO: if IMU interrupt does not exist what do
 static void sys_system_off(bool silent) // TODO: add timeout
 {
 	LOG_INF("System off requested");
+	connection_set_shutdown(); // notify SlimeVR Server of clean shutdown (packet 6/7 tout=1)
 	configure_system_off(); // Common subsystem shutdown and prepare sense pins
 	int64_t start_time = k_uptime_get();
 	if (!silent) // indicate shutdown is happening
@@ -406,7 +408,7 @@ static void sys_system_off(bool silent) // TODO: add timeout
 	sys_disconnect_interface_pins();
 	LOG_INF("Powering off nRF");
 	sys_update_battery_tracker(current_battery_pptt, device_plugged);
-//	retained_update();
+	retained_update();
 	if (!silent)
 	{
 		while (k_uptime_get() - start_time < 650) // wait for pattern to complete
@@ -431,7 +433,7 @@ static void sys_system_reboot(void) // TODO: add timeout
 	// Set system reboot
 	LOG_INF("Rebooting nRF");
 	sys_update_battery_tracker(current_battery_pptt, device_plugged);
-//	retained_update();
+	retained_update();
 	wait_for_logging();
 #if ADAFRUIT_BOOTLOADER // if using Adafruit bootloader, skip dfu for next boot
 	if (!NRF_POWER->GPREGRET) // no other request
@@ -461,7 +463,9 @@ static int sys_power_state_request(enum power_state_request id)
 			return POWER_REQUEST_CLEAR;
 		}
 		requested = id;
-		break;
+		irq_unlock(key);
+		k_sem_give(&power_req_sem);
+		return ret;
 	}
 	irq_unlock(key);
 	return ret;
@@ -684,9 +688,19 @@ static void power_thread(void)
 			power_init = true;
 		}
 
-		if ((battery_discharged && !device_plugged) || docked) // TODO: docked may or may not also mean device_plugged due to charging
+		static uint8_t discharged_streak = 0;
+		if (battery_discharged && !device_plugged)
 		{
-			if (battery_discharged)
+			if (discharged_streak < 3)
+				discharged_streak++;
+		}
+		else
+		{
+			discharged_streak = 0;
+		}
+		if (discharged_streak >= 3 || docked) // TODO: docked may or may not also mean device_plugged due to charging
+		{
+			if (discharged_streak >= 3)
 			{
 				LOG_WRN("Discharged battery");
 				sys_update_battery_tracker(0, device_plugged);
@@ -738,6 +752,6 @@ static void power_thread(void)
 		else
 			set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_CHARGER);
 
-		k_msleep(100);
+		k_sem_take(&power_req_sem, K_MSEC(100));
 	}
 }

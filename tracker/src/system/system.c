@@ -36,7 +36,7 @@ K_THREAD_DEFINE(temp_thread_id, 512, temp_thread, NULL, NULL, NULL, TEMP_THREAD_
 #if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios) // Alternate button if available to use as "reset key"
 #define BUTTON_EXISTS true
 static void button_thread(void);
-K_THREAD_DEFINE(button_thread_id, 512, button_thread, NULL, NULL, NULL, BUTTON_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(button_thread_id, 1024, button_thread, NULL, NULL, NULL, BUTTON_THREAD_PRIORITY, 0, 0);
 #else
 #pragma message "Button GPIO does not exist"
 #endif
@@ -267,7 +267,7 @@ void sys_read(uint16_t id, void *data, size_t len)
 {
 	sys_nvs_init();
 	int err = nvs_read(&fs, id, data, len);
-	if (err < 0)
+	if (err < (int)len)
 	{
 		if (err == -ENOENT) // suppress ENOENT
 		{
@@ -275,7 +275,7 @@ void sys_read(uint16_t id, void *data, size_t len)
 		}
 		else
 		{
-			LOG_ERR("Failed to read from NVS, error: %d", err);
+			LOG_ERR("Failed to read from NVS (err/len: %d/%zu)", err, len);
 			LOG_WRN("Read data set to zero");
 		}
 		memset(data, 0, len);
@@ -298,8 +298,10 @@ void sys_clear(void)
 	uint32_t saved_ts = retained->build_timestamp;
 	memset(retained, 0, sizeof(*retained));
 	retained->build_timestamp = saved_ts;
+	k_mutex_lock(&nvs_init_mutex, K_FOREVER);
 	nvs_clear(&fs);
 	nvs_init = false;
+	k_mutex_unlock(&nvs_init_mutex);
 	vqf_reset_tcal();
 	config_settings_init();
 	retained_update();

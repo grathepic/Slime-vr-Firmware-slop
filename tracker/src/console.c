@@ -539,7 +539,7 @@ static void print_help(void)
 	printk("shutdown                     Power off the device\n");
 	printk("battery                      Get battery information\n");
 	printk("\nscan                         Restart sensor scan\n");
-	printk("calibrate                    Calibrate sensor ZRO\n");
+	printk("calibrate [gyro]             Calibrate sensor ZRO (or gyro-only)\n");
 	printk("6-side                       Calibrate 6-side accelerometer\n");
 #if SENSOR_MAG_EXISTS
 	printk("mag                          Clear magnetometer calibration\n");
@@ -555,9 +555,9 @@ static void print_help(void)
 	printk("\nled <r> <g> <b> <bright> <timeout>  LED Override\n");
 
 #if SENSOR_MAG_EXISTS
-	printk("\nreset_data (zro|acc|mag|bat|all)\n");
+	printk("\nreset_data (zro|acc|tcal|mag|bat|all)\n");
 #else
-	printk("\nreset_data (zro|acc|bat|all)\n");
+	printk("\nreset_data (zro|acc|tcal|bat|all)\n");
 #endif
 
 	printk("\nlist_config                  Display available settings\n");
@@ -804,7 +804,7 @@ static void console_thread(void)
 				}
 				size_t len = 0;
 				int err = base64_decode(tmp, 128, &len, (const uint8_t *)argv[2], strlen(argv[2]));
-				if (err)
+				if (err || len != sizeof(retained->settings))
 				{
 					printk("Unable to decode input\n");
 					k_free(tmp);
@@ -814,6 +814,7 @@ static void console_thread(void)
 				memcpy(retained->settings, tmp, sizeof(retained->settings));
 				config_settings_init(); // reset any non-overridden values
 				sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
+				retained_update();
 				k_free(tmp);
 				printk("Updated config\n");
 			}

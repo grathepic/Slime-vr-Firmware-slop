@@ -178,6 +178,7 @@ void config_0_settings_write(uint16_t id, bool value)
 		config_settings->config_0_settings &= ~write_mask;
 
 	sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
+	retained_update();
 }
 
 void config_1_settings_write(uint16_t id, bool value)
@@ -192,6 +193,7 @@ void config_1_settings_write(uint16_t id, bool value)
 		config_settings->config_1_settings &= ~write_mask;
 
 	sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
+	retained_update();
 }
 
 void config_2_settings_write(uint16_t id, int16_t value)
@@ -203,6 +205,7 @@ void config_2_settings_write(uint16_t id, int16_t value)
 	config_settings->config_2_settings[id] = value;
 
 	sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
+	retained_update();
 }
 
 void config_3_settings_write(uint16_t id, int32_t value)
@@ -214,6 +217,7 @@ void config_3_settings_write(uint16_t id, int32_t value)
 	config_settings->config_3_settings[id] = value;
 
 	sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
+	retained_update();
 }
 
 void config_settings_reset(uint16_t config, uint16_t id)
@@ -240,6 +244,7 @@ void config_settings_reset(uint16_t config, uint16_t id)
 	config_settings_init(); // reset non-overridden value
 
 	sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
+	retained_update();
 }
 
 void config_settings_reset_all(void)
@@ -261,6 +266,7 @@ void config_settings_reset_all(void)
 	config_settings_init(); // reset non-overridden value
 
 	sys_write(SETTINGS_ID, NULL, retained->settings, sizeof(retained->settings));
+	retained_update();
 	reset_confirm = false;
 	LOG_INF("Device settings reset");
 }

@@ -290,7 +290,12 @@ static void console_thread(void)
 			else
 			{
 				int id = (int)parse_u64(argv[1], 10);
-				esb_calibrate_trackers(id);
+				char id_buf[12];
+				snprintk(id_buf, sizeof(id_buf), "%d", id);
+				if (strcmp(id_buf, argv[1]) != 0)
+					printk("Invalid tracker ID: %s\n", argv[1]);
+				else
+					esb_calibrate_trackers(id);
 			}
 		}
 		else if (strcmp(argv[0], command_shutdown) == 0 || strcmp(argv[0], command_sleep) == 0)
@@ -302,7 +307,12 @@ static void console_thread(void)
 			else
 			{
 				int id = (int)parse_u64(argv[1], 10);
-				esb_shutdown_trackers(id);
+				char id_buf[12];
+				snprintk(id_buf, sizeof(id_buf), "%d", id);
+				if (strcmp(id_buf, argv[1]) != 0)
+					printk("Invalid tracker ID: %s\n", argv[1]);
+				else
+					esb_shutdown_trackers(id);
 			}
 		}
 		else if (strcmp(argv[0], command_reboot) == 0)

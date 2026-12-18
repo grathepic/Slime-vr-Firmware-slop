@@ -230,17 +230,20 @@ void sys_update_battery_tracker(int16_t pptt, bool plugged)
 		}
 	}
 
+	bool retained_dirty = false;
 	if (plugged && retained->min_battery_pptt >= 0) // reset tracker while plugged
 	{
 		LOG_INF("Tracker reset");
 		update_statistics();
 		reset_tracker(-1);
 		update_curve(); // recalculate curve for next discharge
+		retained_dirty = true;
 	}
 	else if (!plugged && retained->min_battery_pptt < 0 && pptt > 0) // unplugged, reinitialize tracker
 	{
 		LOG_INF("Tracker initialized: %6.2f%%", (double)pptt / 100.0);
 		reset_tracker(pptt);
+		retained_dirty = true;
 	}
 	if (!plugged && pptt >= 0)
 	{
@@ -249,6 +252,7 @@ void sys_update_battery_tracker(int16_t pptt, bool plugged)
 			LOG_WRN("Unaccounted change to battery SOC: %5.2f%% (min) -> %5.2f%% ", (double)retained->min_battery_pptt / 100.0, (double)pptt / 100.0);
 			update_statistics();
 			reset_tracker(pptt);
+			retained_dirty = true;
 		}
 		else if (pptt > retained->min_battery_pptt + 100) // possible charge (should not happen!) event
 		{
@@ -256,12 +260,14 @@ void sys_update_battery_tracker(int16_t pptt, bool plugged)
 			update_statistics();
 			reset_tracker(pptt);
 			update_curve(); // it is also possible for a device to have no usable charge indicators
+			retained_dirty = true;
 		}
 		else if (pptt > retained->max_battery_pptt + 100) // charge (should not happen!) event // TODO: what is a good threshold
 		{
 			LOG_ERR("Abnormal change to battery SOC: %5.2f%% (max) -> %6.2f%% ", (double)retained->max_battery_pptt / 100.0, (double)pptt / 100.0);
 			update_statistics();
 			reset_tracker(pptt);
+			retained_dirty = true;
 		}
 		else if (last_saved_pptt != -1 && pptt < last_saved_pptt - 100 && k_uptime_ticks() - last_saved_time <= CONFIG_SYS_CLOCK_TICKS_PER_SEC * 60) // rapid "discharge" (e.g. after unplugging)
 		{
@@ -272,6 +278,7 @@ void sys_update_battery_tracker(int16_t pptt, bool plugged)
 			reset_tracker(pptt);
 			last_saved_pptt = pptt; // reset saved pptt
 			last_saved_time = now;
+			retained_dirty = true;
 		}
 		else
 		{
@@ -280,7 +287,15 @@ void sys_update_battery_tracker(int16_t pptt, bool plugged)
 		}
 	}
 
-	retained_update();
+	// Throttle routine CRC32 retained_update() to every 15 s (immediate on state changes & shutdown)
+	// instead of burning ~300 us of CPU + retained_mutex contention at 10 Hz.
+	static int64_t last_retained_ms = -1;
+	int64_t now_ms = k_uptime_get();
+	if (retained_dirty || last_retained_ms < 0 || (now_ms - last_retained_ms) >= 15000)
+	{
+		last_retained_ms = now_ms;
+		retained_update();
+	}
 }
 
 static int16_t last_pptt = -1;
@@ -289,11 +304,11 @@ static uint64_t cached_remaining_time = 0;
 
 int16_t sys_get_calibrated_battery_pptt(int16_t pptt)
 {
-	if (pptt == last_pptt && (valid_result & 32))
+	if (pptt == last_pptt && (valid_result & 64))
 		return last_calibrated_battery_pptt;
 	last_pptt = pptt;
 	last_calibrated_battery_pptt = apply_curve(pptt);
-	valid_result |= 32;
+	valid_result |= 64;
 	return last_calibrated_battery_pptt;
 }
 

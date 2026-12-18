@@ -604,14 +604,24 @@ void updateAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
 
             // step 2: K = P R^T inv(W + R P R^T)
             vqf_real_t K[9];
-            matrix3MultiplyTpsSecond(state->biasP, R, K); // K = P R^T
-            matrix3Multiply(R, K, K); // K = R P R^T
-            K[0] += w[0];
-            K[4] += w[1];
-            K[8] += w[2]; // K = W + R P R^T
-            matrix3Inv(K, K); // K = inv(W + R P R^T)
-            matrix3MultiplyTpsFirst(R, K, K); // K = R^T inv(W + R P R^T)
-            matrix3Multiply(state->biasP, K, K); // K = P R^T inv(W + R P R^T)
+            if (state->restDetected && params->restBiasEstEnabled) {
+                // Fast path when R = I: skip four unnecessary 3x3 multiplies by identity
+                memcpy(K, state->biasP, sizeof(K));
+                K[0] += w[0];
+                K[4] += w[1];
+                K[8] += w[2]; // K = W + P
+                matrix3Inv(K, K); // K = inv(W + P)
+                matrix3Multiply(state->biasP, K, K); // K = P inv(W + P)
+            } else {
+                matrix3MultiplyTpsSecond(state->biasP, R, K); // K = P R^T
+                matrix3Multiply(R, K, K); // K = R P R^T
+                K[0] += w[0];
+                K[4] += w[1];
+                K[8] += w[2]; // K = W + R P R^T
+                matrix3Inv(K, K); // K = inv(W + R P R^T)
+                matrix3MultiplyTpsFirst(R, K, K); // K = R^T inv(W + R P R^T)
+                matrix3Multiply(state->biasP, K, K); // K = P R^T inv(W + R P R^T)
+            }
 
             // step 3: bias = bias + K (y - R bias) = bias + K e
             state->bias[0] += K[0]*e[0] + K[1]*e[1] + K[2]*e[2];
@@ -619,7 +629,9 @@ void updateAcc(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_
             state->bias[2] += K[6]*e[0] + K[7]*e[1] + K[8]*e[2];
 
             // step 4: P = P - K R P (symmetrize & floor diagonals for float32 long-session stability)
-            matrix3Multiply(K, R, K); // K = K R
+            if (!(state->restDetected && params->restBiasEstEnabled)) {
+                matrix3Multiply(K, R, K); // K = K R
+            }
             matrix3Multiply(K, state->biasP, K); // K = K R P
             for(size_t i = 0; i < 9; i++) {
                 state->biasP[i] -= K[i];
@@ -1078,6 +1090,23 @@ void shiftGyrOffset(const vqf_params_t *const params, vqf_state_t *const state, 
             state->restGyrLpState[2 + i] += -(vqf_double_t)delta_rad[i] * n;
         }
     }
+#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
+    // Also shift motionBiasEstBiasLpState (LPF of R*bias) bumplessly so exiting rest immediately
+    // after a thermal slope update has no 3.5 s motion-bias step transient.
+    if (!isnan(state->motionBiasEstBiasLpState[0]) && !isnan(state->motionBiasEstRLpState[0])) {
+        vqf_double_t ac0 = 1.0 - coeffs->accLpB[0];
+        vqf_double_t ac1 = coeffs->accLpB[2] - coeffs->accLpA[1];
+        vqf_double_t dx0 = -(vqf_double_t)delta_rad[0];
+        vqf_double_t dx1 = -(vqf_double_t)delta_rad[1];
+        vqf_double_t dx2 = -(vqf_double_t)delta_rad[2];
+        vqf_double_t db0 = state->motionBiasEstRLpState[0]*dx0 + state->motionBiasEstRLpState[2]*dx1 + state->motionBiasEstRLpState[4]*dx2;
+        vqf_double_t db1 = state->motionBiasEstRLpState[6]*dx0 + state->motionBiasEstRLpState[8]*dx1 + state->motionBiasEstRLpState[10]*dx2;
+        state->motionBiasEstBiasLpState[0] += db0 * ac0;
+        state->motionBiasEstBiasLpState[1] += db0 * ac1;
+        state->motionBiasEstBiasLpState[2] += db1 * ac0;
+        state->motionBiasEstBiasLpState[3] += db1 * ac1;
+    }
+#endif
 }
 
 void setup(vqf_params_t *const params, vqf_state_t *const state, vqf_coeffs_t *const coeffs)

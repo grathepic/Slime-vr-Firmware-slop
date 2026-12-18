@@ -11,7 +11,8 @@
 LOG_MODULE_REGISTER(led, LOG_LEVEL_INF);
 
 static void led_thread(void);
-K_THREAD_DEFINE(led_thread_id, 512, led_thread, NULL, NULL, NULL, LED_THREAD_PRIORITY, 0, 0);
+K_THREAD_DEFINE(led_thread_id, 768, led_thread, NULL, NULL, NULL, LED_THREAD_PRIORITY, 0, 0);
+static K_MUTEX_DEFINE(led_mutex);
 
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 
@@ -340,7 +341,10 @@ void set_led(enum sys_led_pattern led_pattern, int priority)
 #if LED_EXISTS || LED_STRIP_EXISTS
 	if (priority < 0 || priority >= SYS_LED_PATTERN_DEPTH)
 		return;
-	if (led_pattern <= SYS_LED_PATTERN_OFF && k_current_get() == led_thread_id)
+	bool is_led_thread = (k_current_get() == led_thread_id);
+	bool suspend_self = false;
+	k_mutex_lock(&led_mutex, K_FOREVER);
+	if (led_pattern <= SYS_LED_PATTERN_OFF && is_led_thread)
 		led_patterns[current_priority] = led_pattern;
 	else
 		led_patterns[priority] = led_pattern;
@@ -352,17 +356,23 @@ void set_led(enum sys_led_pattern led_pattern, int priority)
 		break;
 	}
 	if (led_pattern == current_led_pattern && led_pattern > SYS_LED_PATTERN_OFF)
+	{
+		k_mutex_unlock(&led_mutex);
 		return;
+	}
 	current_led_pattern = led_pattern;
 	current_priority = priority;
 	led_pattern_state = 0;
 	if (current_led_pattern <= SYS_LED_PATTERN_OFF)
 	{
 		led_suspend();
-		k_thread_suspend(led_thread_id);
+		if (is_led_thread)
+			suspend_self = true;
+		else
+			k_thread_suspend(led_thread_id);
 		LOG_DBG("set_led: suspended led_thread_id");
 	}
-	else if (k_current_get() != led_thread_id) // do not suspend if called from thread
+	else if (!is_led_thread) // do not suspend if called from thread
 	{
 		k_thread_suspend(led_thread_id);
 		LOG_DBG("set_led: suspended led_thread_id");
@@ -378,6 +388,9 @@ void set_led(enum sys_led_pattern led_pattern, int priority)
 		k_wakeup(led_thread_id);
 		LOG_DBG("set_led: resumed led_thread_id");
 	}
+	k_mutex_unlock(&led_mutex);
+	if (suspend_self)
+		k_thread_suspend(led_thread_id);
 #endif
 }
 
@@ -515,14 +528,18 @@ static void led_thread(void)
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			if (led_pattern_state)
 			{
+				k_mutex_lock(&led_mutex, K_FOREVER);
 				led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 0);
 				led_suspend(); // power down PWM & V2 3.3V LED LDO during 9.7 s OFF phase
+				k_mutex_unlock(&led_mutex);
 				k_msleep(9700);
 			}
 			else
 			{
+				k_mutex_lock(&led_mutex, K_FOREVER);
 				led_resume();
 				led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 10000);
+				k_mutex_unlock(&led_mutex);
 				k_msleep(300);
 			}
 			break;

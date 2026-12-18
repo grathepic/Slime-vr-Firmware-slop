@@ -135,8 +135,12 @@ static int divider_setup(void)
 	LOG_INF("ADC gain enum: %d, max voltage: %.2f mV",
 		battery_adc_gain, (double)(max_adc_voltage * 1000.0f));
 
-	// High-impedance dividers (e.g. Fuimini V2 5.6M/3.3M, R_thevenin ~2 MOhm) need 40 us SAADC acquisition time
+	// High-impedance dividers (e.g. Fuimini V2 5.6M/3.3M with 10 nF cap, R_th ~2.08 MOhm) need 40 us
+	// acquisition time and moderate 32x burst oversampling to avoid S/H cap charge-injection droop.
 	uint16_t acq_us = (cfg->output_ohm >= 100000) ? 40 : (cfg->output_ohm != 0 ? 10 : 3);
+	if (cfg->output_ohm >= 100000) {
+		asp->oversampling = 5; // 32x (~1.34 ms burst instead of 128x / 5.38 ms)
+	}
 	*accp = (struct adc_channel_cfg){
 		.gain = battery_adc_gain,
 		.reference = ADC_REF_INTERNAL,
@@ -207,9 +211,9 @@ int battery_sample(void)
 		struct divider_data *ddp = &divider_data;
 		const struct divider_config *dcp = &divider_config;
 		struct adc_sequence *sp = &ddp->adc_seq;
-		static int64_t last_cal_ms = 0;
+		static int64_t last_cal_ms = -1;
 		int64_t now = k_uptime_get();
-		if (last_cal_ms != 0 && (now - last_cal_ms) >= 300000) {
+		if (last_cal_ms >= 0 && (now - last_cal_ms) >= 300000) {
 			// Periodically re-calibrate SAADC offset as die temperature warms up on body
 			sp->calibrate = true;
 		}

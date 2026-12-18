@@ -142,7 +142,7 @@ int sensor_calibration_validate(float *a_bias, float *g_bias, bool write)
 	if (g_bias == NULL)
 		g_bias = gyroBias;
 	float zero[3] = {0};
-	if (!v_epsilon(a_bias, zero, 0.5) || !v_epsilon(g_bias, zero, 50.0)) // check accel is <0.5G and gyro <50dps
+	if (!v_epsilon(a_bias, zero, 0.5) || !v_epsilon(g_bias, zero, 15.0)) // check accel is <0.5G and gyro <15dps
 	{
 		sensor_calibration_clear(a_bias, g_bias, write);
 		LOG_WRN("Invalidated calibration");
@@ -270,6 +270,8 @@ static atomic_t accel_waiting = ATOMIC_INIT(0);
 
 static void sensor_sample_accel(const float a[3])
 {
+	if (!atomic_get(&accel_waiting) && !(magneto_progress & 0b10000000))
+		return;
 	unsigned int key = irq_lock();
 	memcpy(aBuf, a, sizeof(aBuf));
 	irq_unlock(key);
@@ -303,6 +305,8 @@ static atomic_t gyro_waiting = ATOMIC_INIT(0);
 
 static void sensor_sample_gyro(const float g[3])
 {
+	if (!atomic_get(&gyro_waiting))
+		return;
 	unsigned int key = irq_lock();
 	memcpy(gBuf, g, sizeof(gBuf));
 	irq_unlock(key);
@@ -424,15 +428,15 @@ static void sensor_calibrate_imu()
 		sensor_calibration_validate(NULL, NULL, true); // additionally verify old calibration
 		return;
 	}
-	else
-	{
-		LOG_INF("Applying calibration");
-		memcpy(accelBias, a_bias, sizeof(accelBias));
-		memcpy(gyroBias, g_bias, sizeof(gyroBias));
-	}
+	float delta_g[3];
+	for (int i = 0; i < 3; i++)
+		delta_g[i] = g_bias[i] - gyroBias[i];
+	LOG_INF("Applying calibration");
+	memcpy(accelBias, a_bias, sizeof(accelBias));
+	memcpy(gyroBias, g_bias, sizeof(gyroBias));
 	sys_write(MAIN_ACCEL_BIAS_ID, retained->accelBias, accelBias, sizeof(accelBias));
 	sys_write(MAIN_GYRO_BIAS_ID, retained->gyroBias, gyroBias, sizeof(gyroBias));
-	vqf_reanchor_tcal();
+	vqf_reanchor_tcal_delta(delta_g);
 	sensor_fusion_invalidate(); // only invalidate fusion if calibration was successful
 
 	LOG_INF("Finished calibration");
@@ -469,7 +473,7 @@ static void sensor_calibrate_gyro(void)
 	}
 
 	float zero[3] = {0};
-	if (!v_epsilon(g_bias, zero, 50.0))
+	if (!v_epsilon(g_bias, zero, 15.0))
 	{
 		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
 		LOG_WRN("Gyro calibration invalid or aborted, keeping previous bias");
@@ -477,10 +481,13 @@ static void sensor_calibrate_gyro(void)
 		return;
 	}
 
+	float delta_g[3];
+	for (int i = 0; i < 3; i++)
+		delta_g[i] = g_bias[i] - gyroBias[i];
 	LOG_INF("Applying gyro-only calibration");
 	memcpy(gyroBias, g_bias, sizeof(gyroBias));
 	sys_write(MAIN_GYRO_BIAS_ID, retained->gyroBias, gyroBias, sizeof(gyroBias));
-	vqf_reanchor_tcal();
+	vqf_reanchor_tcal_delta(delta_g);
 	sensor_fusion_invalidate();
 
 	LOG_INF("Finished gyro-only calibration");

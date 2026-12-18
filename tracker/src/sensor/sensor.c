@@ -651,14 +651,17 @@ static void sensor_update_sensor_state(void)
 			}
 			if (sensor_timeout == SENSOR_SENSOR_TIMEOUT_ACTIVITY && active_delta > CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY))
 			{
-				LOG_INF("No motion from sensors in %dm", CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY) / 60000);
-				// Queue power state request, it is possible for the request to be overridden so the thread may continue unaware
-				if (CONFIG_2_SETTINGS_READ(CONFIG_2_ACTIVE_TIMEOUT_MODE) == 0 && CONFIG_0_SETTINGS_READ(CONFIG_0_USE_IMU_WAKE_UP))
-					sys_request_WOM(true, false);
-				// Queue power state request, thread will be suspended when entering system_off
-				if (CONFIG_2_SETTINGS_READ(CONFIG_2_ACTIVE_TIMEOUT_MODE) == 1 && CONFIG_0_SETTINGS_READ(CONFIG_0_USER_SHUTDOWN))
-					sys_request_system_off(false);
-				sensor_timeout = SENSOR_SENSOR_TIMEOUT_ACTIVITY_ELAPSED; // only try to suspend once
+				if (!get_status(SYS_STATUS_SERIAL_ACTIVE))
+				{
+					LOG_INF("No motion from sensors in %dm", CONFIG_3_SETTINGS_READ(CONFIG_3_ACTIVE_TIMEOUT_DELAY) / 60000);
+					// Queue power state request, it is possible for the request to be overridden so the thread may continue unaware
+					if (CONFIG_2_SETTINGS_READ(CONFIG_2_ACTIVE_TIMEOUT_MODE) == 0 && CONFIG_0_SETTINGS_READ(CONFIG_0_USE_IMU_WAKE_UP))
+						sys_request_WOM(true, false);
+					// Queue power state request, thread will be suspended when entering system_off
+					if (CONFIG_2_SETTINGS_READ(CONFIG_2_ACTIVE_TIMEOUT_MODE) == 1 && CONFIG_0_SETTINGS_READ(CONFIG_0_USER_SHUTDOWN))
+						sys_request_system_off(false);
+					sensor_timeout = SENSOR_SENSOR_TIMEOUT_ACTIVITY_ELAPSED; // only try to suspend once
+				}
 			}
 		}
 		if (CONFIG_1_SETTINGS_READ(CONFIG_1_USE_IMU_TIMEOUT) && CONFIG_0_SETTINGS_READ(CONFIG_0_USE_IMU_WAKE_UP) && sensor_timeout == SENSOR_SENSOR_TIMEOUT_IMU && last_data_delta > imu_timeout) // No motion in ramp time
@@ -691,12 +694,20 @@ static void sensor_update_sensor_state(void)
 		last_data_time = now;
 		sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
 
-		if (motion_start_time == 0)
+		// Only reset the long activity shutdown timer on real motion (>2.5 deg rotation or >2.5 s sustained disturbance).
+		// VQF requires restMinT=2.0 s to re-enter restDetected after a single spike; once VQF sees >=0.5 s of continuous
+		// stillness (restT >= 0.5 s), clear motion_start_time so brief floor/rack bumps never wipe hours of idle time.
+		if (fusion_id == FUSION_VQF && vqf_get_rest_t() >= 0.5f)
+		{
+			motion_start_time = 0;
+		}
+		else if (motion_start_time == 0)
+		{
 			motion_start_time = now;
+		}
 
-		// Only reset the long activity shutdown timer on real motion (>2.5 deg rotation or >1.5 s continuous non-rest)
-		// so a brief floor vibration or bumping the charging rack never wipes out hours of idle time.
-		bool real_motion = calibrating || !q_epsilon(q, active_anchor_q, 0.044f) || ((now - motion_start_time) > 1500);
+		bool real_motion = calibrating || !q_epsilon(q, active_anchor_q, 0.044f) ||
+			(motion_start_time != 0 && (now - motion_start_time) > 2500);
 		if (real_motion)
 		{
 			last_active_time = now;
@@ -885,11 +896,10 @@ void sensor_loop(void)
 			int64_t loop_begin = k_uptime_ticks();
 #endif
 			// Apply any deferred fusion invalidation safely on sensor_thread
+			// (init() already zeros VQF internal bias while preserving Gyro TCal feed-forward offset)
 			if (atomic_cas(&fusion_invalidate_pending, 1, 0))
 			{
 				sensor_fusion->init(gyro_actual_time, accel_actual_time, mag_actual_time);
-				float g_off[3] = {0};
-				sensor_fusion->set_gyro_bias(g_off);
 				sensor_retained_write();
 			}
 
@@ -916,7 +926,12 @@ void sensor_loop(void)
 			// Read IMU (FIFO) using full static buffer (avoids artificial 1024 B drain cap)
 			static uint8_t raw_data[1900];
 			uint16_t packets = sensor_imu->data_read(raw_data, sizeof(raw_data));
-			if (fusion_id == FUSION_VQF && (reconfig || packets == 0))
+#if !IMU_INT_EXISTS
+			sensor_data_time = k_uptime_ticks();
+#endif
+			bool fifo_capped = (sensor_imu_id == IMU_ICM45686 && packets >= sizeof(raw_data) / 20) ||
+				(sensor_imu_id == IMU_LSM6DSV && packets >= sizeof(raw_data) / 7);
+			if (fusion_id == FUSION_VQF && (reconfig || packets == 0 || fifo_capped))
 				vqf_reset_prev_gyr();
 
 			// Debug info

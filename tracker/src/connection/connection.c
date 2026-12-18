@@ -101,8 +101,10 @@ void connection_update_sensor_data(float *q, float *a, int64_t data_time)
 {
 	// data_time is in system ticks, nonzero means valid measurement
 	int64_t now = k_uptime_get();
+	// sensor_thread is the sole writer of sensor_q; compute precision flag outside irq_lock()
+	bool precise = q_epsilon(q, sensor_q, 0.005);
 	unsigned int key = irq_lock();
-	send_precise_quat = q_epsilon(q, sensor_q, 0.005);
+	send_precise_quat = precise;
 	memcpy(sensor_q, q, sizeof(sensor_q));
 	memcpy(sensor_a, a, sizeof(sensor_a));
 	quat_update_time = now;

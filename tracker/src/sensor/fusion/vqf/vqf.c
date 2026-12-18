@@ -63,7 +63,9 @@ static float last_a[3] = {0};
 #define GYRO_TCAL_MAX_OFFSET 1.5f
 #define GYRO_TCAL_MIN_SPAN_C 4.0f
 #define GYRO_TCAL_MIN_VAR_T 1.5f
-#define GYRO_TCAL_RIDGE_LAMBDA 0.5f
+// Bayesian ridge prior scaled by 1/sum_w: equals 0.5 at activation (w=6), decays to 0.0625 at w=48
+// so mature thermal slopes are no longer permanently under-compensated by 20-25%.
+#define GYRO_TCAL_RIDGE_PRIOR 3.0f
 
 struct gyro_tcal_data {
 	uint32_t magic;
@@ -81,6 +83,7 @@ struct gyro_tcal_data {
 };
 
 static struct gyro_tcal_data tcal;
+static K_MUTEX_DEFINE(tcal_mutex);
 static bool tcal_loaded = false;
 static bool tcal_dirty = false;
 static float tcal_temp_ema = 25.0f;
@@ -90,22 +93,40 @@ static int64_t tcal_last_learn_ms = 0;
 static float tcal_last_learn_temp = 0.0f;
 static float tcal_offset[3] = {0};
 
-static void tcal_update_offset_from_temp(void)
+static void tcal_set_offset_atomic(const float off[3])
 {
-	if (!tcal_temp_valid || !tcal.slope_valid) {
-		tcal_offset[0] = 0.0f;
-		tcal_offset[1] = 0.0f;
-		tcal_offset[2] = 0.0f;
-		return;
-	}
-	float dt = tcal_temp_ema - tcal.t_ref;
-	for (int i = 0; i < 3; i++) {
-		float off = tcal.slope[i] * dt;
-		tcal_offset[i] = CLAMP(off, -GYRO_TCAL_MAX_OFFSET, GYRO_TCAL_MAX_OFFSET);
-	}
+	unsigned int key = irq_lock();
+	tcal_offset[0] = off[0];
+	tcal_offset[1] = off[1];
+	tcal_offset[2] = off[2];
+	irq_unlock(key);
 }
 
-static void tcal_load_once(void)
+static void tcal_get_offset_atomic(float off[3])
+{
+	unsigned int key = irq_lock();
+	off[0] = tcal_offset[0];
+	off[1] = tcal_offset[1];
+	off[2] = tcal_offset[2];
+	irq_unlock(key);
+}
+
+// Caller must hold tcal_mutex
+static void tcal_update_offset_from_temp_locked(void)
+{
+	float new_off[3] = {0.0f, 0.0f, 0.0f};
+	if (tcal_temp_valid && tcal.slope_valid) {
+		float dt = tcal_temp_ema - tcal.t_ref;
+		for (int i = 0; i < 3; i++) {
+			float off = tcal.slope[i] * dt;
+			new_off[i] = CLAMP(off, -GYRO_TCAL_MAX_OFFSET, GYRO_TCAL_MAX_OFFSET);
+		}
+	}
+	tcal_set_offset_atomic(new_off);
+}
+
+// Caller must hold tcal_mutex
+static void tcal_load_once_locked(void)
 {
 	if (tcal_loaded)
 		return;
@@ -127,52 +148,111 @@ static void tcal_load_once(void)
 		memset(&tcal, 0, sizeof(tcal));
 		tcal.magic = GYRO_TCAL_MAGIC;
 	}
-	tcal_update_offset_from_temp();
+	tcal_update_offset_from_temp_locked();
+}
+
+static void tcal_load_once(void)
+{
+	k_mutex_lock(&tcal_mutex, K_FOREVER);
+	tcal_load_once_locked();
+	k_mutex_unlock(&tcal_mutex);
 }
 
 void vqf_flush_tcal(void)
 {
-	if (!tcal_dirty)
+	struct gyro_tcal_data snap;
+	k_mutex_lock(&tcal_mutex, K_FOREVER);
+	if (!tcal_dirty) {
+		k_mutex_unlock(&tcal_mutex);
 		return;
+	}
 	tcal.magic = GYRO_TCAL_MAGIC;
-	sys_write(MAIN_GYRO_TCAL_ID, NULL, &tcal, sizeof(tcal));
+	snap = tcal;
 	tcal_dirty = false;
+	k_mutex_unlock(&tcal_mutex);
+	sys_write(MAIN_GYRO_TCAL_ID, NULL, &snap, sizeof(snap));
+}
+
+void vqf_reanchor_tcal_delta(const float delta_b[3])
+{
+	k_mutex_lock(&tcal_mutex, K_FOREVER);
+	tcal_load_once_locked();
+	// If no valid temperature reading exists yet, reset cleanly rather than writing a bogus t_ref.
+	if (!tcal_temp_valid) {
+		k_mutex_unlock(&tcal_mutex);
+		vqf_reset_tcal();
+		return;
+	}
+	// Keep learned physical thermal slope d(bias)/dT and re-anchor t_ref to current temp.
+	// When delta_b = new_gyroBias - old_gyroBias is provided, algebraically shift the OLS
+	// sufficient statistics to the new (t_ref, gyroBias) origin so prior thermal learning is
+	// preserved across rack ZRO calibrations instead of being wiped back to w=0.
+	float old_t_ref = tcal.t_ref;
+	float new_t_ref = tcal_temp_ema;
+	bool shifted_ok = false;
+	if (delta_b != NULL && tcal.sum_w > 0.0f && isfinite(old_t_ref) && old_t_ref >= 5.0f && old_t_ref <= 70.0f) {
+		float dt = new_t_ref - old_t_ref;
+		float w = tcal.sum_w;
+		float old_st = tcal.sum_t;
+		float new_st = old_st - w * dt;
+		float new_stt = tcal.sum_tt - 2.0f * dt * old_st + w * dt * dt;
+		float new_sb[3], new_stb[3];
+		shifted_ok = isfinite(new_st) && isfinite(new_stt) && new_stt >= -1e-3f;
+		if (shifted_ok && new_stt < 0.0f) {
+			new_stt = 0.0f;
+		}
+		for (int i = 0; shifted_ok && i < 3; i++) {
+			float db = delta_b[i];
+			float old_sb = tcal.sum_b[i];
+			new_sb[i] = old_sb - w * db;
+			new_stb[i] = tcal.sum_tb[i] - dt * old_sb - db * old_st + w * dt * db;
+			if (!isfinite(db) || !isfinite(new_sb[i]) || !isfinite(new_stb[i])) {
+				shifted_ok = false;
+			}
+		}
+		if (shifted_ok) {
+			tcal.t_ref = new_t_ref;
+			tcal.sum_t = new_st;
+			tcal.sum_tt = new_stt;
+			for (int i = 0; i < 3; i++) {
+				tcal.sum_b[i] = new_sb[i];
+				tcal.sum_tb[i] = new_stb[i];
+			}
+		}
+	}
+	if (!shifted_ok) {
+		tcal.t_ref = new_t_ref;
+		tcal.sum_w = 0.0f;
+		tcal.sum_t = 0.0f;
+		tcal.sum_tt = 0.0f;
+		memset(tcal.sum_b, 0, sizeof(tcal.sum_b));
+		memset(tcal.sum_tb, 0, sizeof(tcal.sum_tb));
+		tcal.t_min = new_t_ref;
+		tcal.t_max = new_t_ref;
+	}
+	tcal_last_learn_ms = 0;
+	tcal_update_offset_from_temp_locked();
+	tcal_dirty = true;
+	k_mutex_unlock(&tcal_mutex);
+	vqf_flush_tcal();
 }
 
 void vqf_reanchor_tcal(void)
 {
-	tcal_load_once();
-	// If no valid temperature reading exists yet, reset cleanly rather than writing a bogus t_ref.
-	if (!tcal_temp_valid) {
-		vqf_reset_tcal();
-		return;
-	}
-	// Keep learned physical thermal slope d(bias)/dT, but re-anchor reference temp to current temp
-	// and clear OLS accumulators after a fresh manual ZRO calibration.
-	tcal.t_ref = tcal_temp_ema;
-	tcal.sum_w = 0.0f;
-	tcal.sum_t = 0.0f;
-	tcal.sum_tt = 0.0f;
-	memset(tcal.sum_b, 0, sizeof(tcal.sum_b));
-	memset(tcal.sum_tb, 0, sizeof(tcal.sum_tb));
-	tcal.t_min = tcal.t_ref;
-	tcal.t_max = tcal.t_ref;
-	tcal_last_learn_ms = 0;
-	tcal_update_offset_from_temp();
-	tcal_dirty = true;
-	vqf_flush_tcal();
+	vqf_reanchor_tcal_delta(NULL);
 }
 
 void vqf_reset_tcal(void)
 {
+	k_mutex_lock(&tcal_mutex, K_FOREVER);
 	memset(&tcal, 0, sizeof(tcal));
 	tcal.magic = GYRO_TCAL_MAGIC;
 	tcal_loaded = true;
 	tcal_last_learn_ms = 0;
-	tcal_offset[0] = 0.0f;
-	tcal_offset[1] = 0.0f;
-	tcal_offset[2] = 0.0f;
+	float zero[3] = {0.0f, 0.0f, 0.0f};
+	tcal_set_offset_atomic(zero);
 	tcal_dirty = true;
+	k_mutex_unlock(&tcal_mutex);
 	vqf_flush_tcal();
 }
 
@@ -180,7 +260,8 @@ void vqf_get_tcal_info(struct vqf_tcal_info *out)
 {
 	if (!out)
 		return;
-	tcal_load_once();
+	k_mutex_lock(&tcal_mutex, K_FOREVER);
+	tcal_load_once_locked();
 	out->slope_valid = tcal.slope_valid != 0;
 	out->temp_valid = tcal_temp_valid;
 	out->t_ref = tcal.t_ref;
@@ -189,7 +270,8 @@ void vqf_get_tcal_info(struct vqf_tcal_info *out)
 	out->sum_w = tcal.sum_w;
 	out->temp_ema = tcal_temp_ema;
 	memcpy(out->slope, tcal.slope, sizeof(out->slope));
-	memcpy(out->offset, tcal_offset, sizeof(out->offset));
+	tcal_get_offset_atomic(out->offset);
+	k_mutex_unlock(&tcal_mutex);
 }
 
 void vqf_reset_prev_gyr(void)
@@ -201,14 +283,21 @@ void vqf_update_temp(float temp_c)
 {
 	if (!isfinite(temp_c) || temp_c < 5.0f || temp_c > 70.0f)
 		return;
-	tcal_load_once();
+
+	bool should_flush = false;
+	bool should_shift = false;
+	vqf_real_t delta_rad[3] = {0};
+
+	k_mutex_lock(&tcal_mutex, K_FOREVER);
+	tcal_load_once_locked();
 
 	int64_t now = k_uptime_get();
 	if (!tcal_temp_valid) {
 		tcal_temp_ema = temp_c;
 		tcal_temp_valid = true;
 		tcal_last_temp_ms = now;
-		tcal_update_offset_from_temp();
+		tcal_update_offset_from_temp_locked();
+		k_mutex_unlock(&tcal_mutex);
 		return;
 	}
 
@@ -216,7 +305,7 @@ void vqf_update_temp(float temp_c)
 	tcal_last_temp_ms = now;
 	float alpha = CLAMP(dt_s / 5.0f, 0.005f, 0.25f);
 	tcal_temp_ema += alpha * (temp_c - tcal_temp_ema);
-	tcal_update_offset_from_temp();
+	tcal_update_offset_from_temp_locked();
 
 	// Never learn thermal slopes while USB-connected/charging (charger PCB heat gradient differs
 	// from body heat) or while manual calibration is running.
@@ -228,35 +317,48 @@ void vqf_update_temp(float temp_c)
 		    (last_idle_flush_ms == 0 || (now - last_idle_flush_ms) >= 1800000))
 		{
 			last_idle_flush_ms = now;
-			vqf_flush_tcal();
+			should_flush = true;
 		}
+		k_mutex_unlock(&tcal_mutex);
+		if (should_flush)
+			vqf_flush_tcal();
 		return;
 	}
 
 	// Require well-settled rest (>= 5 s, ~8.3 restFilterTau time constants -> 99.98% settled)
 	// and quiet relative deviations so subtle breathing/swaying cannot contaminate the fit.
-	if (!getRestDetected(&state) || state.restT < 5.0f)
+	if (!getRestDetected(&state) || state.restT < 5.0f) {
+		k_mutex_unlock(&tcal_mutex);
 		return;
+	}
 
 	vqf_real_t rel_dev[2] = {1.0f, 1.0f};
 	getRelativeRestDeviations(&params, &state, rel_dev);
-	if (rel_dev[0] > 0.5f || rel_dev[1] > 0.5f)
+	if (rel_dev[0] > 0.5f || rel_dev[1] > 0.5f) {
+		k_mutex_unlock(&tcal_mutex);
 		return;
+	}
 
 	// Temperature-novelty gating: never flood OLS with repeated points at one constant temp.
 	bool due = (tcal_last_learn_ms == 0) ||
 		(fabsf(tcal_temp_ema - tcal_last_learn_temp) >= 0.6f) ||
 		(((now - tcal_last_learn_ms) >= 300000) && (fabsf(tcal_temp_ema - tcal_last_learn_temp) >= 0.3f));
-	if (!due)
+	if (!due) {
+		k_mutex_unlock(&tcal_mutex);
 		return;
+	}
 
 	// Use settled restLastGyrLp directly (lag-free instantaneous ZRO vs slow bias KF).
+	float cur_off[3];
+	tcal_get_offset_atomic(cur_off);
 	float total_b[3];
 	const float rad_to_deg = 180.0f / (float)M_PI;
 	for (int i = 0; i < 3; i++) {
-		total_b[i] = tcal_offset[i] + state.restLastGyrLp[i] * rad_to_deg;
-		if (!isfinite(total_b[i]) || fabsf(total_b[i]) > 3.0f)
+		total_b[i] = cur_off[i] + state.restLastGyrLp[i] * rad_to_deg;
+		if (!isfinite(total_b[i]) || fabsf(total_b[i]) > 3.0f) {
+			k_mutex_unlock(&tcal_mutex);
 			return;
+		}
 	}
 
 	tcal_last_learn_ms = now;
@@ -296,27 +398,34 @@ void vqf_update_temp(float temp_c)
 	}
 	tcal_dirty = true;
 
-	// True weighted temperature variance check + ridge regularization to prevent narrow-span slope explosion
+	// True weighted temperature variance check + 1/w-scaled ridge regularization
 	if (tcal.sum_w >= 6.0f && (tcal.t_max - tcal.t_min) >= GYRO_TCAL_MIN_SPAN_C) {
 		float inv_w = 1.0f / tcal.sum_w;
 		float mean_t = tcal.sum_t * inv_w;
 		float var_t = tcal.sum_tt * inv_w - mean_t * mean_t;
 		if (var_t >= GYRO_TCAL_MIN_VAR_T) {
 			tcal.slope_valid = 1;
-			vqf_real_t delta_rad[3] = {0};
+			float ridge = GYRO_TCAL_RIDGE_PRIOR * inv_w;
+			float new_off_arr[3];
 			for (int i = 0; i < 3; i++) {
 				float cov_tb = tcal.sum_tb[i] * inv_w - mean_t * (tcal.sum_b[i] * inv_w);
-				float new_slope = cov_tb / (var_t + GYRO_TCAL_RIDGE_LAMBDA);
+				float new_slope = cov_tb / (var_t + ridge);
 				new_slope = CLAMP(new_slope, -GYRO_TCAL_MAX_SLOPE, GYRO_TCAL_MAX_SLOPE);
-				float old_off = tcal_offset[i];
+				float old_off = cur_off[i];
 				float new_off = CLAMP(new_slope * dt, -GYRO_TCAL_MAX_OFFSET, GYRO_TCAL_MAX_OFFSET);
 				delta_rad[i] = (new_off - old_off) * (float)DEG_TO_RAD;
 				tcal.slope[i] = new_slope;
-				tcal_offset[i] = new_off;
+				new_off_arr[i] = new_off;
 			}
-			// Exact bumpless transfer across bias, restLastGyrLp, and restGyrLpState
-			shiftGyrOffset(&params, &state, &coeffs, delta_rad);
+			tcal_set_offset_atomic(new_off_arr);
+			should_shift = true;
 		}
+	}
+	k_mutex_unlock(&tcal_mutex);
+
+	if (should_shift) {
+		// Exact bumpless transfer across bias, restLastGyrLp, restGyrLpState, and motionBiasEstBiasLpState
+		shiftGyrOffset(&params, &state, &coeffs, delta_rad);
 	}
 	// Do NOT call sys_write() here: flash writes stall CPU/ESB radio. Persisted on sleep/shutdown/cal.
 }
@@ -399,10 +508,12 @@ void vqf_save(void *data)
 void vqf_update_gyro(float *g, float time)
 {
 	// TODO: time unused?
+	float off[3];
+	tcal_get_offset_atomic(off);
 	float g_rad[3] = {0};
 	// g is in deg/s; apply online thermal bias compensation then convert to rad/s
 	for (int i = 0; i < 3; i++)
-		g_rad[i] = (g[i] - tcal_offset[i]) * DEG_TO_RAD;
+		g_rad[i] = (g[i] - off[i]) * DEG_TO_RAD;
 	updateGyr(&params, &state, &coeffs, g_rad);
 }
 
@@ -437,16 +548,20 @@ void vqf_update(float *g, float *a, float *m, float time)
 
 void vqf_get_gyro_bias(float *g_off)
 {
+	float off[3];
+	tcal_get_offset_atomic(off);
 	getBiasEstimate(&state, &coeffs, g_off);
 	for (int i = 0; i < 3; i++)
-		g_off[i] += tcal_offset[i] * (float)DEG_TO_RAD;
+		g_off[i] += off[i] * (float)DEG_TO_RAD;
 }
 
 void vqf_set_gyro_bias(float *g_off)
 {
+	float off[3];
+	tcal_get_offset_atomic(off);
 	float adj[3];
 	for (int i = 0; i < 3; i++)
-		adj[i] = g_off[i] - tcal_offset[i] * (float)DEG_TO_RAD;
+		adj[i] = g_off[i] - off[i] * (float)DEG_TO_RAD;
 	setBiasEstimate(&state, adj, -1);
 }
 
@@ -479,6 +594,11 @@ void vqf_get_quat(float *q)
 bool vqf_get_rest_detected(void)
 {
 	return getRestDetected(&state);
+}
+
+float vqf_get_rest_t(void)
+{
+	return state.restT;
 }
 
 void vqf_get_relative_rest_deviations(float *out)

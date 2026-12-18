@@ -94,10 +94,18 @@ float v_diff_mag(const float *a, const float *b)
 
 bool q_epsilon(const float *x, const float *y, float eps)
 {
-	float s = fabsf(x[0]*y[0] + x[1]*y[1] + x[2]*y[2] + x[3]*y[3]);
-	if (s > 1)
-		return true;
-	return (2 * acosf(s)) < eps;
+	// Use sign-aligned Euclidean chord distance in R^4: ||x - sgn(dot)*y||^2 = 4*sin^2(theta/4).
+	// Avoids float32 catastrophic cancellation in acosf(dot) near dot=1 (which floors at ~0.00069 rad)
+	// and eliminates trig calls on the hot sensor/connection path.
+	float dot = x[0]*y[0] + x[1]*y[1] + x[2]*y[2] + x[3]*y[3];
+	float sign = (dot < 0.0f) ? -1.0f : 1.0f;
+	float d0 = x[0] - sign * y[0];
+	float d1 = x[1] - sign * y[1];
+	float d2 = x[2] - sign * y[2];
+	float d3 = x[3] - sign * y[3];
+	float dist2 = d0*d0 + d1*d1 + d2*d2 + d3*d3;
+	float thresh = (eps < 0.25f) ? (0.5f * eps) : (2.0f * sinf(0.25f * eps));
+	return dist2 < (thresh * thresh);
 }
 
 bool v_epsilon(const float *a, const float *b, float eps)
@@ -143,7 +151,7 @@ void q_fem(const float *q, float *out)
 	float a = 1 - w * w;
 	float inv_sqrt_a = 1/sqrtf(a + EPS); // inversesqrt
 	float k = a * inv_sqrt_a;
-	float atan_term = (2 / M_PI) * atanf(k / w);
+	float atan_term = (2.0f / M_PI) * atan2f(k, w);
 	float sign_w = (q[0] == 0) ? 1 : copysignf(1, q[0]);
 	float s = atan_term * inv_sqrt_a * sign_w;
 	out[0] = s * q[1];

@@ -40,6 +40,7 @@ struct vqf_tcal_info {
 void vqf_update_sensor_ids(int imu);
 void vqf_update_temp(float temp_c);
 void vqf_reanchor_tcal(void);
+void vqf_reanchor_tcal_delta(const float delta_b[3]);
 void vqf_reset_tcal(void);
 void vqf_flush_tcal(void);
 void vqf_get_tcal_info(struct vqf_tcal_info *out);
@@ -61,6 +62,7 @@ void vqf_get_lin_a(float *lin_a);
 void vqf_get_quat(float *q);
 
 bool vqf_get_rest_detected(void);
+float vqf_get_rest_t(void);
 void vqf_get_relative_rest_deviations(float *out);
 
 extern const sensor_fusion_t sensor_fusion_vqf;
