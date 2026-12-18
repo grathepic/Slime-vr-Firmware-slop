@@ -140,7 +140,7 @@ jobs:
             set -e
             cat "$log_file"
             if [ "$rc" -ne 0 ]; then
-              echo "::error title=${label} build failed::$(grep -E 'error:|ERROR:|FAILED:|CMake Error|undefined reference|warning:.*Kconfig' "$log_file" | head -n 15 | tr '\n' ' ' | cut -c1-1800)"
+              echo "::error title=${label} build failed::$(grep -E 'multiple definition|first defined|overflowed|will not fit|undefined reference|error:|ERROR:|CMake Error|warning:.*Kconfig' "$log_file" | head -n 15 | tr '\n' ' ' | cut -c1-1800)"
               exit "$rc"
             fi
           }
