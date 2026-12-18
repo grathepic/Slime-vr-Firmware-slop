@@ -12,7 +12,7 @@ LOG_MODULE_REGISTER(led, LOG_LEVEL_INF);
 
 static void led_thread(void);
 K_THREAD_DEFINE(led_thread_id, 768, led_thread, NULL, NULL, NULL, LED_THREAD_PRIORITY, 0, 0);
-static K_MUTEX_DEFINE(led_mutex);
+static K_SEM_DEFINE(led_wake_sem, 0, 1);
 
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
 
@@ -82,12 +82,14 @@ static int current_priority;
 #if LED_EXISTS || LED_STRIP_EXISTS
 static enum sys_led_pattern led_patterns[SYS_LED_PATTERN_DEPTH] = {[0 ... (SYS_LED_PATTERN_DEPTH - 1)] = SYS_LED_PATTERN_OFF};
 static int led_pattern_state;
+static uint32_t led_pattern_gen;
 
 static uint8_t override_r;
 static uint8_t override_g;
 static uint8_t override_b;
 static uint8_t override_brightness;
 static uint16_t override_timeout;
+static bool override_pending;
 
 static int led_pin_init(void)
 {
@@ -336,71 +338,53 @@ static void set_colors_from_override() {
 
 void set_led(enum sys_led_pattern led_pattern, int priority)
 {
-	LOG_DBG("set_led: current_led_pattern %d, current_priority %d", current_led_pattern, current_priority);
 	LOG_DBG("set_led: pattern %d, priority %d", led_pattern, priority);
 #if LED_EXISTS || LED_STRIP_EXISTS
 	if (priority < 0 || priority >= SYS_LED_PATTERN_DEPTH)
 		return;
-	bool is_led_thread = (k_current_get() == led_thread_id);
-	bool suspend_self = false;
-	k_mutex_lock(&led_mutex, K_FOREVER);
+	bool is_led_thread = !k_is_in_isr() && (k_current_get() == led_thread_id);
+	bool wake = false;
+	unsigned int key = irq_lock();
 	if (led_pattern <= SYS_LED_PATTERN_OFF && is_led_thread)
 		led_patterns[current_priority] = led_pattern;
 	else
 		led_patterns[priority] = led_pattern;
-	for (priority = 0; priority < SYS_LED_PATTERN_DEPTH; priority++)
+	int next_priority = SYS_LED_PATTERN_DEPTH;
+	enum sys_led_pattern next_pattern = SYS_LED_PATTERN_OFF;
+	for (int i = 0; i < SYS_LED_PATTERN_DEPTH; i++)
 	{
-		if (led_patterns[priority] == SYS_LED_PATTERN_OFF)
+		if (led_patterns[i] == SYS_LED_PATTERN_OFF)
 			continue;
-		led_pattern = led_patterns[priority];
+		next_pattern = led_patterns[i];
+		next_priority = i;
 		break;
 	}
-	if (led_pattern == current_led_pattern && led_pattern > SYS_LED_PATTERN_OFF)
+	if (next_pattern != current_led_pattern)
 	{
-		k_mutex_unlock(&led_mutex);
-		return;
+		current_led_pattern = next_pattern;
+		current_priority = next_priority;
+		led_pattern_gen++;
+		wake = true;
 	}
-	current_led_pattern = led_pattern;
-	current_priority = priority;
-	led_pattern_state = 0;
-	if (current_led_pattern <= SYS_LED_PATTERN_OFF)
+	else if (next_pattern > SYS_LED_PATTERN_OFF)
 	{
-		led_suspend();
-		if (is_led_thread)
-			suspend_self = true;
-		else
-			k_thread_suspend(led_thread_id);
-		LOG_DBG("set_led: suspended led_thread_id");
+		current_priority = next_priority;
 	}
-	else if (!is_led_thread) // do not suspend if called from thread
-	{
-		k_thread_suspend(led_thread_id);
-		LOG_DBG("set_led: suspended led_thread_id");
-		led_resume();
-		k_thread_resume(led_thread_id);
-		k_wakeup(led_thread_id);
-		LOG_DBG("set_led: resumed led_thread_id");
-	}
-	else
-	{
-		led_resume();
-		k_thread_resume(led_thread_id);
-		k_wakeup(led_thread_id);
-		LOG_DBG("set_led: resumed led_thread_id");
-	}
-	k_mutex_unlock(&led_mutex);
-	if (suspend_self)
-		k_thread_suspend(led_thread_id);
+	irq_unlock(key);
+	if (wake && !is_led_thread)
+		k_sem_give(&led_wake_sem);
 #endif
 }
 
 void led_override(enum user_led_pattern pattern, uint8_t r, uint8_t g, uint8_t b, uint8_t brightness, uint32_t timeout) {
 #if LED_EXISTS || LED_STRIP_EXISTS
+	bool wake = false;
+	unsigned int key = irq_lock();
 	if (pattern == U_PATTERN_OFF) {
-		if (override_timeout != 0) {
+		if (override_timeout != 0 || override_pending) {
 			override_timeout = 0;
-			k_thread_resume(led_thread_id);
-			k_wakeup(led_thread_id);
+			override_pending = false;
+			wake = true;
 		}
 	} else if (pattern == U_PATTERN_ON) {
 		override_r = r;
@@ -408,10 +392,12 @@ void led_override(enum user_led_pattern pattern, uint8_t r, uint8_t g, uint8_t b
 		override_b = b;
 		override_brightness = brightness;
 		override_timeout = timeout > UINT16_MAX ? UINT16_MAX : timeout;
-		// Defer led_resume() to led_thread so led_override() is safe to call from ESB ISR
-		k_thread_resume(led_thread_id);
-		k_wakeup(led_thread_id);
+		override_pending = true;
+		wake = true;
 	}
+	irq_unlock(key);
+	if (wake)
+		k_sem_give(&led_wake_sem);
 #endif
 }
 
@@ -421,40 +407,75 @@ static void led_thread(void)
 	LOG_WRN("LED GPIO does not exist");
 	return;
 #else
+	bool hw_active = false;
+	uint32_t last_gen = 0;
+
 	while (1)
 	{
-		if (override_timeout > 0) {
-			led_resume();
-			set_colors_from_override();
-			uint16_t sleep_for = override_timeout;
+		unsigned int key = irq_lock();
+		bool run_override = override_pending && (override_timeout > 0);
+		uint16_t ov_ms = override_timeout;
+		if (run_override)
+		{
+			override_pending = false;
 			override_timeout = 0;
-			k_msleep(sleep_for);
-			if (override_timeout == 0 && current_led_pattern <= SYS_LED_PATTERN_OFF) {
-				led_suspend();
+		}
+		enum sys_led_pattern pattern = current_led_pattern;
+		uint32_t gen = led_pattern_gen;
+		irq_unlock(key);
+
+		if (run_override) {
+			if (!hw_active) {
+				led_resume();
+				hw_active = true;
 			}
+			set_colors_from_override();
+			k_sem_take(&led_wake_sem, K_MSEC(ov_ms));
 			continue;
 		}
-		LOG_DBG("led_thread: current_led_pattern %d", current_led_pattern);
-		switch (current_led_pattern)
+
+		if (gen != last_gen) {
+			last_gen = gen;
+			led_pattern_state = 0;
+		}
+
+		LOG_DBG("led_thread: pattern %d", pattern);
+		if (pattern <= SYS_LED_PATTERN_OFF)
+		{
+			if (hw_active) {
+				led_suspend();
+				hw_active = false;
+			}
+			k_sem_take(&led_wake_sem, K_FOREVER);
+			continue;
+		}
+
+		if (pattern != SYS_LED_PATTERN_ACTIVE_PERSIST && !hw_active)
+		{
+			led_resume();
+			hw_active = true;
+		}
+
+		switch (pattern)
 		{
 		case SYS_LED_PATTERN_ON:
 			led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 10000);
-			k_thread_suspend(led_thread_id);
+			k_sem_take(&led_wake_sem, K_FOREVER);
 			break;
 		case SYS_LED_PATTERN_SHORT:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_PAIRING, 10000, led_pattern_state * 10000);
-			k_msleep(led_pattern_state == 1 ? 100 : 900);
+			k_sem_take(&led_wake_sem, K_MSEC(led_pattern_state == 1 ? 100 : 900));
 			break;
 		case SYS_LED_PATTERN_LONG:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, led_pattern_state * 10000);
-			k_msleep(500);
+			k_sem_take(&led_wake_sem, K_MSEC(500));
 			break;
 		case SYS_LED_PATTERN_FLASH:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, led_pattern_state * 10000);
-			k_msleep(200);
+			k_sem_take(&led_wake_sem, K_MSEC(200));
 			break;
 
 		case SYS_LED_PATTERN_ONESHOT_WAKE:
@@ -463,7 +484,7 @@ static void led_thread(void)
 			if (led_pattern_state == 4)
 				set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
 			else
-				k_msleep(100);
+				k_sem_take(&led_wake_sem, K_MSEC(100));
 			break;
 		case SYS_LED_PATTERN_ONESHOT_POWERON:
 			led_pattern_state++;
@@ -471,7 +492,7 @@ static void led_thread(void)
 			if (led_pattern_state == 6)
 				set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
 			else
-				k_msleep(100);
+				k_sem_take(&led_wake_sem, K_MSEC(100));
 			break;
 		case SYS_LED_PATTERN_ONESHOT_POWEROFF:
 			led_pattern_state++;
@@ -479,7 +500,7 @@ static void led_thread(void)
 			if (led_pattern_state == 7)
 				set_led(SYS_LED_PATTERN_OFF_FORCE, SYS_LED_PRIORITY_HIGHEST);
 			else
-				k_msleep(100);
+				k_sem_take(&led_wake_sem, K_MSEC(100));
 			break;
 
 		case SYS_LED_PATTERN_ONESHOT_PROGRESS:
@@ -488,7 +509,7 @@ static void led_thread(void)
 			if (led_pattern_state == 6)
 				set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
 			else
-				k_msleep(200);
+				k_sem_take(&led_wake_sem, K_MSEC(200));
 			break;
 		case SYS_LED_PATTERN_ONESHOT_COMPLETE:
 			led_pattern_state++;
@@ -496,22 +517,20 @@ static void led_thread(void)
 			if (led_pattern_state == 10)
 				set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_HIGHEST);
 			else
-				k_msleep(200);
+				k_sem_take(&led_wake_sem, K_MSEC(200));
 			break;
 
 		case SYS_LED_PATTERN_ON_PERSIST:
 			led_pin_set(SYS_LED_COLOR_SUCCESS, 2000, 10000);
-			k_thread_suspend(led_thread_id);
+			k_sem_take(&led_wake_sem, K_FOREVER);
 			break;
 		case SYS_LED_PATTERN_LONG_PERSIST:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_CHARGING, 2000, led_pattern_state * 10000);
-			k_msleep(500);
+			k_sem_take(&led_wake_sem, K_MSEC(500));
 			break;
 		case SYS_LED_PATTERN_PULSE_PERSIST:
 			led_pattern_state = (led_pattern_state + 1) % 1000;
-//			float led_value = sinf(led_pattern_state * (M_PI / 1000));
-//			led_pin_set(SYS_LED_COLOR_CHARGING, 10000, led_value * 10000);
 			int led_value = led_pattern_state > 500 ? 1000 - led_pattern_state : led_pattern_state;
 			if (led_value < 200)
 				led_value = (led_value) * 30;
@@ -522,63 +541,69 @@ static void led_thread(void)
 			else
 				led_value = (led_value - 400) * 5 + 9500;
 			led_pin_set(SYS_LED_COLOR_CHARGING, 10000, led_value);
-			k_msleep(5);
+			k_sem_take(&led_wake_sem, K_MSEC(5));
 			break;
 		case SYS_LED_PATTERN_ACTIVE_PERSIST: // off duration first because the device may turn on multiple times rapidly and waste battery power
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			if (led_pattern_state)
 			{
-				k_mutex_lock(&led_mutex, K_FOREVER);
-				led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 0);
-				led_suspend(); // power down PWM & V2 3.3V LED LDO during 9.7 s OFF phase
-				k_mutex_unlock(&led_mutex);
-				k_msleep(9700);
+				if (hw_active) {
+					led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 0);
+					led_suspend(); // power down PWM & V2 3.3V LED LDO during 9.7 s OFF phase
+					hw_active = false;
+				}
+				k_sem_take(&led_wake_sem, K_MSEC(9700));
 			}
 			else
 			{
-				k_mutex_lock(&led_mutex, K_FOREVER);
-				led_resume();
+				if (!hw_active) {
+					led_resume();
+					hw_active = true;
+				}
 				led_pin_set(SYS_LED_COLOR_DEFAULT, 10000, 10000);
-				k_mutex_unlock(&led_mutex);
-				k_msleep(300);
+				k_sem_take(&led_wake_sem, K_MSEC(300));
 			}
 			break;
 
 		case SYS_LED_PATTERN_ERROR_A: // TODO: should this use 20% duty cycle?
 			led_pattern_state = (led_pattern_state + 1) % 10;
 			led_pin_set(SYS_LED_COLOR_ERROR, 10000, (led_pattern_state < 4 && led_pattern_state % 2) * 10000);
-			k_msleep(500);
+			k_sem_take(&led_wake_sem, K_MSEC(500));
 			break;
 		case SYS_LED_PATTERN_ERROR_B:
 			led_pattern_state = (led_pattern_state + 1) % 10;
 			led_pin_set(SYS_LED_COLOR_ERROR, 10000, (led_pattern_state < 6 && led_pattern_state % 2) * 10000);
-			k_msleep(500);
+			k_sem_take(&led_wake_sem, K_MSEC(500));
 			break;
 		case SYS_LED_PATTERN_ERROR_C:
 			led_pattern_state = (led_pattern_state + 1) % 10;
 			led_pin_set(SYS_LED_COLOR_ERROR, 10000, (led_pattern_state < 8 && led_pattern_state % 2) * 10000);
-			k_msleep(500);
+			k_sem_take(&led_wake_sem, K_MSEC(500));
 			break;
 		case SYS_LED_PATTERN_ERROR_D:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_ERROR, 10000, led_pattern_state * 10000);
-			k_msleep(500);
+			k_sem_take(&led_wake_sem, K_MSEC(500));
 			break;
 
 		case SYS_LED_PATTERN_WARNING:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_CHARGING, 10000, led_pattern_state * 10000);
-			k_msleep(500);
+			k_sem_take(&led_wake_sem, K_MSEC(500));
 			break;
 		case SYS_LED_PATTERN_CRITICAL:
 			led_pattern_state = (led_pattern_state + 1) % 2;
 			led_pin_set(SYS_LED_COLOR_ERROR, 10000, led_pattern_state * 10000);
-			k_msleep(100);
+			k_sem_take(&led_wake_sem, K_MSEC(100));
 			break;
 
 		default:
-			LOG_DBG("led_thread: suspending led_thread_id");
-			k_thread_suspend(led_thread_id);
+			if (hw_active) {
+				led_suspend();
+				hw_active = false;
+			}
+			k_sem_take(&led_wake_sem, K_FOREVER);
+			break;
 		}
 	}
 #endif
