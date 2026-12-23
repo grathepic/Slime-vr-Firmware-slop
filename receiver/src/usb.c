@@ -20,7 +20,7 @@ static void status_cb(enum usb_dc_status_code status, const uint8_t *param)
 	case USB_DC_RESET:
 	case USB_DC_DISCONNECTED:
 		configured = false;
-		hid_set_usb_enabled(false);
+		hid_set_usb_configured(false);
 		break;
 	case USB_DC_SUSPEND:
 		hid_set_usb_enabled(false);
@@ -37,15 +37,14 @@ static void status_cb(enum usb_dc_status_code status, const uint8_t *param)
 		{
 			// from usb_device.c: A configuration index of 0 unconfigures the device.
 			configured = false;
-			hid_set_usb_enabled(false);
+			hid_set_usb_configured(false);
 		}
 		else
 		{
 			if (!configured)
 			{
 				configured = true;
-				hid_set_usb_enabled(true);
-				hid_int_in_ready();
+				hid_set_usb_configured(true);
 			}
 			else
 			{

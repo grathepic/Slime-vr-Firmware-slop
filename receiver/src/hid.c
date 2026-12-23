@@ -76,7 +76,6 @@ static const uint8_t hid_report_desc[] = {
 uint16_t sent_device_addr = 0;
 volatile bool usb_enabled = false;
 int64_t last_registration_sent = 0;
-static volatile int64_t last_in_submit_ms = 0;
 
 static void packet_device_addr(uint8_t *report, uint16_t id) // associate id and tracker address
 {
@@ -100,7 +99,6 @@ static void send_report(struct k_work *work)
 	if (!atomic_test_and_set_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {
 		int64_t now_ms = k_uptime_get();
 		last_registration_sent = now_ms;
-		last_in_submit_ms = now_ms;
 		int ret, wrote;
 		int buffer_index = 0;
 		struct report_t report;
@@ -131,11 +129,13 @@ static void send_report(struct k_work *work)
 
 		ret = hid_int_ep_write(hdev, report_buffer, sizeof(report_buffer), &wrote);
 
-		if (ret != 0) {
+		if (ret == -EAGAIN) {
+			// Endpoint 0x83 is still armed in hardware waiting for host poll:
+			// keep hid_ep_in_busy set so int_in_ready_cb resumes cleanly without -11 spam.
+			LOG_DBG("HID IN endpoint still busy (-EAGAIN)");
+		} else if (ret != 0) {
 			atomic_clear_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
 			LOG_ERR("Failed to submit report: %d", ret);
-		} else {
-			//LOG_DBG("Report submitted");
 		}
 	} else { // busy with what
 		//LOG_DBG("HID IN endpoint busy");
@@ -220,12 +220,9 @@ static void report_event_handler(struct k_timer *dummy)
 {
 	if (!usb_enabled)
 		return;
-	// Recover if a Windows USB suspend/resume dropped an in-flight IN URB without firing int_in_ready_cb
-	if (atomic_test_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG) &&
-	    last_in_submit_ms > 0 && (k_uptime_get() - last_in_submit_ms) >= 250) {
-		atomic_clear_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
+	if (!atomic_test_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {
+		k_work_submit(&report_send);
 	}
-	k_work_submit(&report_send);
 }
 
 static void protocol_cb(const struct device *dev, uint8_t protocol)
@@ -273,17 +270,29 @@ void hid_init(void)
 	usb_enabled = false;
 }
 
+void hid_set_usb_configured(bool is_configured)
+{
+	if (is_configured) {
+		// Fresh USB configuration: hardware endpoints are idle; clear busy flags BEFORE enabling
+		atomic_clear_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
+		atomic_clear_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG);
+		usb_enabled = true;
+		k_work_submit(&report_read);
+		k_work_submit(&report_send);
+	} else {
+		usb_enabled = false;
+		atomic_set_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
+		atomic_set_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG);
+	}
+}
+
 void hid_set_usb_enabled(bool enabled)
 {
 	usb_enabled = enabled;
 	if (enabled) {
+		// On USB resume, preserve existing endpoint busy state so we never double-write an armed EP 0x83
 		if (!atomic_test_bit(hid_ep_out_busy, HID_EP_BUSY_FLAG)) {
 			k_work_submit(&report_read);
-		}
-		// If returning from USB suspend with a stale pre-suspend busy flag, clear and re-kick IN endpoint
-		if (atomic_test_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG) &&
-		    last_in_submit_ms > 0 && (k_uptime_get() - last_in_submit_ms) >= 50) {
-			atomic_clear_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
 		}
 		if (!atomic_test_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {
 			k_work_submit(&report_send);

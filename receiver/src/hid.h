@@ -29,6 +29,7 @@
 
 void hid_init(void);
 
+void hid_set_usb_configured(bool is_configured);
 void hid_set_usb_enabled(bool enabled);
 
 void hid_int_in_ready(void);
